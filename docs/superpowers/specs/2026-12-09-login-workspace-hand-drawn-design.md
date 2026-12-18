@@ -1,0 +1,8 @@
+# Login and Workspace Hand-Drawn Design
+
+- **Intent:** Establish minimalist hand-drawn line art with restrained accent color as PMS's visual direction, starting with Login and Workspace. This should make the interface feel distinct while retaining clarity and familiarity for employee users.
+- **Scope:** Refine existing Login and Workspace screens, including HTML component accents such as borders, separators, control outlines, and interactive states. Preserve current page structure, content, behavior, data, and authentication flow. Use existing illustrations and assets; create no new assets.
+- **Non-goals:** Restyle other routes now; change UX or functionality; add dependencies; introduce heavy sketch textures, irregular borders that harm readability, or decorative noise.
+- **Approaches:** (1) Keep existing structure and illustrations, add restrained hand-drawn details to selected HTML components; selected by user for continuity and lower effort. (2) Replace core illustrations and major visual forms with new hand-drawn assets; deferred to avoid asset work and larger redesign in this pass.
+- **Design direction:** Minimalist hand-drawn line art with accent colors. Apply the hand-drawn quality selectively to login fields/buttons and workspace choice/cards/section details. Keep text, hit areas, keyboard focus, contrast, and responsive behavior crisp and accessible. Accent hue and implementation details are builder decisions, aligned with existing palette/assets.
+- **Verification:** Run the app; inspect Login and Workspace on desktop and mobile; check keyboard focus and interaction; run relevant tests and `npm test`.

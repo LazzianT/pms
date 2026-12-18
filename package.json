@@ -1,0 +1,27 @@
+{
+  "name": "pms-login",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "dev": "npm --prefix server run dev",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "build": "vite build",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "lucide-react": "^1.89.0",
+    "mssql": "^11.0.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-router-dom": "^7.18.7"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.7.0",
+    "concurrently": "^9.2.0",
+    "nodemon": "^3.1.14",
+    "vite": "^6.3.5"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "pms-server",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "dev": "nodemon --watch . --ext js,json --exec \"node --env-file-if-exists=../.env index.js\"",
+    "start": "node --env-file-if-exists=../.env index.js"
+  }
+}

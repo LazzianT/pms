@@ -1,0 +1,9 @@
+{
+  "name": "pms-client",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "dev": "vite --config ../vite.config.js",
+    "build": "vite build --config ../vite.config.js"
+  }
+}

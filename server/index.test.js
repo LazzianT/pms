@@ -1,0 +1,528 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createApp } = require('./index.js');
+const { createSignedSession } = require('./auth.js');
+const SECRET = 'test-secret-that-is-long-enough-for-hmac';
+const signedCookie = nip => `pms_session=${createSignedSession(nip, SECRET)}`;
+
+function memoryStore() {
+  const workspaces = [];
+  const projects = [];
+  const members = new Map();
+  const tasks = [];
+  const activities = [];
+  return {
+    workspaces, projects, members, tasks, activities,
+    async listWorkspaces(nip) { return workspaces.filter(w => members.get(w.workspaceId)?.has(nip)).map(w => ({ ...w, role: members.get(w.workspaceId).get(nip) })); },
+    async createWorkspace({ name, description, ownerNip }) { const w = { workspaceId: workspaces.length + 1, name, description }; workspaces.push(w); members.set(w.workspaceId, new Map([[ownerNip, 'owner']])); return w; },
+    async getWorkspaceMembers({ workspaceId }) { return [...(members.get(workspaceId) || [])].map(([nip, role]) => ({ nip, role })); },
+    async getWorkspace({ workspaceId, nip }) { const w = workspaces.find(x => x.workspaceId === workspaceId), role = members.get(workspaceId)?.get(nip); return w && role ? { ...w, role } : null; },
+    async addMember({ workspaceId, nip, role }) { if (members.get(workspaceId).has(nip)) { const e = Error(); e.number = 2627; throw e; } members.get(workspaceId).set(nip, role); return { nip, role }; },
+    async removeMember({ workspaceId, nip }) { if (members.get(workspaceId).get(nip) === 'owner' && [...members.get(workspaceId).values()].filter(x => x === 'owner').length === 1) return false; return members.get(workspaceId).delete(nip); },
+    async createProject({ workspaceId, name, description, ownerNip, memberNips = [], priority, planStartDate, planEndDate }) { if (projects.some(p => p.workspaceId === workspaceId && p.name === name)) { const e = Error(); e.number = 2627; throw e; } for (const memberNip of memberNips) { if (members.get(workspaceId).has(memberNip)) { const e = Error(); e.number = 2627; throw e; } members.get(workspaceId).set(memberNip, 'member'); } const p = { projectId: projects.length + 1, workspaceId, name, description, ownerNip, priority, planStartDate, planEndDate, status: 'planning' }; projects.push(p); return p; },
+    async listProjects({ workspaceId }) { return projects.filter(p => p.workspaceId === workspaceId); },
+    async listProjectTasks({ workspaceId, projectId }) { return projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId) ? tasks.filter(t => t.projectId === projectId).map(t => ({ ...t, activities: activities.filter(a => a.taskId === t.taskId) })) : null; },
+    async createProjectTask({ workspaceId, projectId, title, description, planStartDate, planEndDate, picNip = null }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return null; const task = { taskId: tasks.length + 1, projectId, title, description, status: 'planning', planStartDate, planEndDate, actualEndDate: null, picNip }; tasks.push(task); return task; },
+    async updateProjectTask({ workspaceId, projectId, taskId, ...values }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return null; const task = tasks.find(t => t.taskId === taskId && t.projectId === projectId); if (!task) return null; Object.assign(task, values); return task; },
+    async deleteProjectTask({ workspaceId, projectId, taskId }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return false; const index = tasks.findIndex(t => t.taskId === taskId && t.projectId === projectId); if (index < 0) return false; tasks.splice(index, 1); return true; },
+    async updateTaskCompletion({ workspaceId, projectId, taskId, actorNip, status, actualEndDate }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return null; const task = tasks.find(t => t.taskId === taskId && t.projectId === projectId); if (!task) return null; const before = { status: task.status, actualEndDate: task.actualEndDate }; if (before.status !== status || before.actualEndDate !== actualEndDate) activities.push({ taskId, actorNip, eventType: 'completion_updated', beforeJson: JSON.stringify(before), afterJson: JSON.stringify({ status, actualEndDate }) }); Object.assign(task, { status, actualEndDate }); return task; }
+  };
+}
+
+async function withServer(app, run) {
+  const server = app.listen(0);
+  await new Promise(resolve => server.once('listening', resolve));
+  try { await run(`http://127.0.0.1:${server.address().port}`); }
+  finally { await new Promise(resolve => server.close(resolve)); }
+}
+
+test('rejects invalid login with one generic message', async () => {
+  const app = createApp({ secret: 'test-secret-that-is-long-enough-for-hmac', queryEmployee: async () => null });
+  await withServer(app, async url => {
+    const response = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nip: '123', password: '010101' }) });
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: 'NIP atau kata sandi tidak sesuai.' });
+  });
+});
+
+test('sets cookie only after matching HRIS birth date', async () => {
+  const app = createApp({ secret: 'test-secret-that-is-long-enough-for-hmac', queryEmployee: async nip => nip === '00123' ? { NIP: nip, Name: 'Dewi Anggraini', BirthDate: new Date('2001-02-03T00:00:00Z') } : null });
+  await withServer(app, async url => {
+    const response = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nip: '00123', password: '030201' }) });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('set-cookie'), /HttpOnly/);
+    assert.deepEqual(await response.json(), { ok: true });
+  });
+});
+
+test('session exposes workspace-creation permission only for authorized departments', async () => {
+  const app = createApp({ secret: SECRET, queryEmployee: async nip => ({ NIP: nip, Name: 'Employee', DepartID: nip === '0800' ? '0800 ' : nip, BirthDate: new Date('2001-02-03T00:00:00Z') }) });
+  await withServer(app, async url => {
+    for (const [nip, expected] of [['0800', false], ['0700', true], ['0900', false]]) {
+      const login = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nip, password: '030201' }) });
+      const cookie = login.headers.get('set-cookie').split(';')[0];
+      const response = await fetch(`${url}/api/auth/me`, { headers: { cookie } });
+      assert.deepEqual(await response.json(), { authenticated: true, nip, name: 'Employee', canCreateWorkspace: expected });
+    }
+  });
+});
+
+test('workspace creation logs the failing stage without exposing details to the client', async () => {
+  const errors = [];
+  const app = createApp({ secret: SECRET, logger: { error: (...args) => errors.push(args) }, pmsStore: { async createWorkspace() { throw Object.assign(new Error('workspace_id must be supplied'), { number: 515 }); } }, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    const response = await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'Service unavailable.' });
+    assert.equal(errors[0][1].message, 'workspace_id must be supplied');
+    assert.equal(errors[0][1].stage, 'workspace insert');
+    assert.doesNotMatch(JSON.stringify(errors[0][1]), /Team|123/);
+  });
+});
+
+test('workspace insert does not fail when SQL result has no recordset', async () => {
+  const app = createApp({ secret: SECRET, pmsStore: {
+    async createWorkspace() { return { workspaceId: 17, name: 'Team' }; },
+    async getWorkspace() { return { workspaceId: 17, name: 'Team', role: 'owner' }; },
+    async listProjects() { return []; },
+    async getWorkspaceMembers() { return [{ nip: '123', role: 'owner' }]; }
+  }, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    const response = await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+    assert.equal(response.status, 201);
+    assert.equal((await response.json()).id, 17);
+  });
+});
+
+test('only department 0700 may create workspaces', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: nip }) });
+  await withServer(app, async url => {
+    for (const nip of ['0900', '0800', '0700']) {
+      const response = await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+      assert.equal(response.status, nip === '0700' ? 201 : 403);
+    }
+    assert.equal(store.workspaces.length, 1);
+  });
+});
+
+test('limits repeated login attempts from the same client', async () => {
+  const app = createApp({ secret: 'test-secret-that-is-long-enough-for-hmac', queryEmployee: async () => null });
+  await withServer(app, async url => {
+    let response;
+    for (let i = 0; i < 5; i++) response = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nip: '123', password: '010101' }) });
+    response = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nip: '123', password: '010101' }) });
+    assert.equal(response.status, 429);
+  });
+});
+
+test('serves the SPA entry point for direct workspace navigation in production', async () => {
+  const previous = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  try {
+    const app = createApp({ secret: 'test-secret-that-is-long-enough-for-hmac', queryEmployee: async () => null });
+    await withServer(app, async url => {
+      const response = await fetch(`${url}/workspace`);
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get('content-type'), /text\/html/);
+      assert.match(await response.text(), /<div id="root"><\/div>/);
+    });
+  } finally {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  }
+});
+
+test('creates workspace with owner membership and scopes listing to signed session', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    const response = await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('00123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: '  Team  ', description: 'D', ownerNip: '999' }) });
+    assert.equal(response.status, 201);
+    assert.deepEqual(await response.json(), { id: 1, name: 'Team', description: 'D', role: 'owner', members: [{ nip: '00123', role: 'owner' }], projects: [] });
+    const listed = await fetch(`${url}/api/workspaces`, { headers: { cookie: signedCookie('other') } });
+    assert.deepEqual(await listed.json(), []);
+  });
+});
+
+test('rejects unauthenticated workspace API and ignores forged actor NIP', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    assert.equal((await fetch(`${url}/api/workspaces`)).status, 401);
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'A', actorNip: '456' }) });
+    assert.equal(store.members.get(1).has('123'), true);
+    assert.equal(store.members.get(1).has('456'), false);
+  });
+});
+
+test('requires member route NIP to match body NIP', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    const created = await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+    assert.equal(created.status, 201);
+    const response = await fetch(`${url}/api/workspaces/1/members/456`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ nip: '789' }) });
+    assert.equal(response.status, 400);
+    assert.equal(store.members.get(1).has('789'), false);
+  });
+});
+
+test('requires member listing method instead of returning a fabricated incomplete list', async () => {
+  const store = memoryStore(); delete store.getWorkspaceMembers;
+  store.getWorkspaceMembers = undefined;
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+    const response = await fetch(`${url}/api/workspaces/1`, { headers: { cookie: signedCookie('123') } });
+    assert.equal(response.status, 503);
+  });
+});
+
+test('member can read workspace and projects but cannot mutate membership or projects', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+    store.members.get(1).set('456', 'member');
+    const read = await fetch(`${url}/api/workspaces/1`, { headers: { cookie: signedCookie('456') } });
+    assert.equal(read.status, 200);
+    assert.equal((await read.json()).members.length, 2);
+    for (const [path, method, body] of [
+      ['/api/workspaces/1/members/789', 'POST', { nip: '789' }],
+      ['/api/workspaces/1/members/123', 'DELETE'],
+      ['/api/workspaces/1/projects', 'POST', { name: 'Project', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31' }]
+    ]) {
+      const response = await fetch(`${url}${path}`, { method, headers: { cookie: signedCookie('456'), ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      assert.equal(response.status, 403);
+    }
+  });
+});
+
+test('owner adds and removes members, cannot remove last owner, and creates projects', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => nip === '999' ? null : ({ NIP: nip, DepartID: '0700', secret: 'hidden' }) });
+  await withServer(app, async url => {
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+    assert.equal((await fetch(`${url}/api/workspaces/1/members/999`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ nip: '999' }) })).status, 404);
+    assert.equal((await fetch(`${url}/api/workspaces/1/members/123`, { method: 'DELETE', headers: { cookie: signedCookie('123') } })).status, 409);
+    assert.deepEqual(await (await fetch(`${url}/api/workspaces/1/members/456`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ nip: '456' }) })).json(), { nip: '456', role: 'member' });
+    const created = await fetch(`${url}/api/workspaces/1/projects`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: '  P  ', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31' }) });
+    assert.equal(created.status, 201);
+    assert.deepEqual(await created.json(), { id: 1, workspaceId: 1, name: 'P', description: '', ownerNip: '123', status: 'planning' });
+    assert.equal((await fetch(`${url}/api/workspaces/1/members/456`, { method: 'DELETE', headers: { cookie: signedCookie('123') } })).status, 200);
+  });
+});
+
+test('project member candidate search requires owner and a two-character query', async () => {
+  const store = memoryStore();
+  let searches = 0;
+  store.searchProjectMemberCandidates = async ({ workspaceId, projectId, term, limit }) => { searches++; return [{ nip: '456', name: `${term} Example` }]; };
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, Name: 'Employee', DepartID: '0700' }) });
+  await withServer(app, async url => {
+    assert.equal((await fetch(`${url}/api/workspaces/1/projects/1/member-candidates?q=An`)).status, 401);
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+    await fetch(`${url}/api/workspaces/1/projects`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Project', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31' }) });
+    assert.equal((await fetch(`${url}/api/workspaces/1/projects/1/member-candidates?q=A`, { headers: { cookie: signedCookie('123') } })).status, 200);
+    assert.deepEqual(await (await fetch(`${url}/api/workspaces/1/projects/1/member-candidates?q=A`, { headers: { cookie: signedCookie('123') } })).json(), []);
+    assert.equal(searches, 0);
+    const response = await fetch(`${url}/api/workspaces/1/projects/1/member-candidates?q=An`, { headers: { cookie: signedCookie('123') } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), [{ nip: '456', name: 'An Example' }]);
+    assert.equal(searches, 1);
+    store.members.get(1).set('789', 'member');
+    const denied = await fetch(`${url}/api/workspaces/1/projects/1/member-candidates?q=An`, { headers: { cookie: signedCookie('789') } });
+    assert.equal(denied.status, 403);
+    assert.equal(searches, 1);
+  });
+});
+
+test('owner can add project members and search filters existing members', async () => {
+  const store = memoryStore();
+  const projectMembers = new Map();
+  store.listProjectMembers = async ({ projectId }) => projectMembers.get(projectId) || [];
+  store.addProjectMembers = async ({ workspaceId, projectId, memberNips }) => {
+    if (!store.projects.some(project => project.projectId === projectId && project.workspaceId === workspaceId)) return null;
+    const current = projectMembers.get(projectId) || [];
+    for (const nip of new Set(memberNips)) if (!current.some(member => member.nip === nip)) current.push({ nip, name: `Employee ${nip}` });
+    projectMembers.set(projectId, current);
+    return current;
+  };
+  store.searchProjectMemberCandidates = async ({ projectId }) => [{ nip: '456', name: 'A' }, { nip: '789', name: 'B' }].filter(member => !projectMembers.get(projectId)?.some(existing => existing.nip === member.nip));
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, Name: `Employee ${nip}`, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+    await fetch(`${url}/api/workspaces/1/projects`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Project', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31' }) });
+    const invalid = await fetch(`${url}/api/workspaces/1/projects/999/members`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ memberNips: ['456'] }) });
+    assert.equal(invalid.status, 404);
+    const added = await fetch(`${url}/api/workspaces/1/projects/1/members`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ memberNips: ['456'] }) });
+    assert.deepEqual(await added.json(), [{ nip: '456', name: 'Employee 456' }]);
+    const candidates = await fetch(`${url}/api/workspaces/1/projects/1/member-candidates?q=Em`, { headers: { cookie: signedCookie('123') } });
+    assert.deepEqual(await candidates.json(), [{ nip: '789', name: 'B' }]);
+  });
+});
+
+test('creates a project and adds selected workspace members through one request', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
+    const response = await fetch(`${url}/api/workspaces/1/projects`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Project', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31', memberNips: ['456'] }) });
+    assert.equal(response.status, 201);
+    assert.equal(store.members.get(1).get('456'), 'member');
+    assert.equal(store.projects.length, 1);
+  });
+});
+
+test('project task API scopes reads and enforces owner task management and member completion updates', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    const post = (path, nip, value) => fetch(`${url}${path}`, { method: 'POST', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(value) });
+    await post('/api/workspaces', '123', { name: 'Team' });
+    await post('/api/workspaces/1/members/456', '123', { nip: '456' });
+    await post('/api/workspaces/1/projects', '123', { name: 'Project', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31' });
+    const base = '/api/workspaces/1/projects/1/tasks';
+    const task = { title: 'Review', description: '', planStartDate: '2026-12-02', planEndDate: '2026-12-10' };
+    assert.equal((await fetch(`${url}${base}`, { headers: { cookie: signedCookie('789') } })).status, 404);
+    assert.equal((await post(base, '456', task)).status, 403);
+    assert.equal((await fetch(`${url}${base}`)).status, 401);
+    assert.equal((await post(base, '123', { ...task, planStartDate: '2026-12-11' })).status, 400);
+    const created = await post(base, '123', { ...task, picNip: '456' });
+    assert.equal(created.status, 201);
+    const taskId = (await created.json()).id;
+    const patch = (nip, value) => fetch(`${url}${base}/${taskId}`, { method: 'PATCH', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(value) });
+    assert.equal((await patch('456', { title: 'Changed', planStartDate: '2026-12-02', planEndDate: '2026-12-10' })).status, 403);
+    assert.equal((await patch('456', { status: 'done' })).status, 400);
+    assert.equal((await patch('456', { status: 'done', actualEndDate: '2026-12-05' })).status, 200);
+    assert.equal(store.activities.length, 1);
+    assert.equal((await patch('456', { status: 'planning', actualEndDate: null })).status, 200);
+    assert.equal(store.activities.length, 2);
+    assert.equal((await fetch(`${url}${base}/${taskId}`, { method: 'DELETE', headers: { cookie: signedCookie('456') } })).status, 403);
+    assert.equal((await fetch(`${url}${base}/${taskId}`, { method: 'DELETE', headers: { cookie: signedCookie('123') } })).status, 200);
+  });
+});
+
+test('validates API fields, reports conflicts and hides dependency errors', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    const post = (path, value) => fetch(`${url}${path}`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify(value) });
+    assert.equal((await post('/api/workspaces', { name: '  ' })).status, 400);
+    assert.equal((await post('/api/workspaces', { name: 'x'.repeat(121) })).status, 400);
+    assert.equal((await post('/api/workspaces', { name: 'OK', description: 'x'.repeat(2001) })).status, 400);
+    await post('/api/workspaces', { name: 'Team' });
+    assert.equal((await post('/api/workspaces/1/members/12x', { nip: '12x' })).status, 400);
+    assert.equal((await post('/api/workspaces/1/members/456', { nip: '456' })).status, 201);
+    assert.equal((await post('/api/workspaces/1/members/456', { nip: '456' })).status, 409);
+    assert.equal((await post('/api/workspaces/1/projects', { name: 'A' })).status, 400);
+    const project = { name: 'A', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31' };
+    assert.equal((await post('/api/workspaces/1/projects', project)).status, 201);
+    assert.equal((await post('/api/workspaces/1/projects', project)).status, 409);
+    assert.equal((await post('/api/workspaces/1/projects', { ...project, planStartDate: '2026-13-01' })).status, 400);
+    assert.equal((await post('/api/workspaces/1/projects', { ...project, planStartDate: '2026-12-30', planEndDate: '2026-12-01' })).status, 400);
+    assert.equal((await fetch(`${url}/api/workspaces/999`, { headers: { cookie: signedCookie('123') } })).status, 404);
+    const broken = memoryStore(); broken.listWorkspaces = async () => { throw Error('private db detail'); };
+    const brokenApp = createApp({ secret: SECRET, pmsStore: broken });
+    await withServer(brokenApp, async other => {
+      const response = await fetch(`${other}/api/workspaces`, { headers: { cookie: signedCookie('123') } });
+      assert.equal(response.status, 503);
+      assert.doesNotMatch(await response.text(), /private db detail/);
+    });
+  });
+});
+
+test('returns 413 for oversized JSON payloads', async () => {
+  const app = createApp({ secret: SECRET, pmsStore: memoryStore() });
+  await withServer(app, async url => {
+    const response = await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'x', extra: 'x'.repeat(11000) }) });
+    assert.equal(response.status, 413);
+  });
+});
+
+test('fails closed when HRIS query throws', async () => {
+  const app = createApp({ secret: 'test-secret-that-is-long-enough-for-hmac', queryEmployee: async () => { throw new Error('sensitive database detail'); } });
+  await withServer(app, async url => {
+    const response = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ nip: '123', password: '010101' }) });
+    assert.equal(response.status, 503);
+    assert.doesNotMatch(await response.text(), /sensitive database detail/);
+  });
+});
+
+test('dashboard maps workspace counts, upcoming tasks and activity for the signed-in employee only', async () => {
+  const seen = [];
+  const app = createApp({ secret: SECRET, pmsStore: { async getDashboard(args) { seen.push(args); return {
+    workspaces: [{ id: 1, name: 'Tim', role: 'owner', projectCount: '2', memberCount: '3', taskCount: '5', doneCount: '2', lateCount: '1' }],
+    upcoming: [{ id: 9, title: 'Review', dueDate: new Date('2026-12-20T00:00:00Z'), status: 'pending', projectId: 3, projectName: 'Web', workspaceId: 1, workspaceName: 'Tim' }],
+    activity: [{ id: 4, actorNip: '123', actorName: 'Dewi', eventType: 'completion_updated', occurredAt: new Date('2026-12-16T01:00:00Z'), taskTitle: 'Review', workspaceId: 1, workspaceName: 'Tim' }],
+  }; } } });
+  const server = app.listen(0);
+  await new Promise(resolve => server.once('listening', resolve));
+  const { port } = server.address();
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/dashboard`, { headers: { cookie: signedCookie('123') } });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(seen[0].nip, '123');
+    assert.match(seen[0].today, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(body.workspaces[0].taskCount, 5);
+    assert.equal(body.workspaces[0].lateCount, 1);
+    assert.equal(body.upcoming[0].dueDate, '2026-12-20');
+    assert.equal(body.upcoming[0].status, 'planning');
+    assert.equal(body.activity[0].actorName, 'Dewi');
+    const anonymous = await fetch(`http://127.0.0.1:${port}/api/dashboard`);
+    assert.equal(anonymous.status, 401);
+  } finally {
+    server.close();
+  }
+});
+
+test('my-projects lists only projects the signed-in employee is a member of', async () => {
+  const seen = [];
+  const app = createApp({ secret: SECRET, pmsStore: { async listMyProjects(args) { seen.push(args); return [
+    { id: 3, name: 'Web', status: 'active', priority: 'high', planStartDate: new Date('2026-12-01T00:00:00Z'), planEndDate: new Date('2026-12-31T00:00:00Z'), taskCount: 4, doneCount: 1, workspaceId: 1, workspaceName: 'Tim' },
+  ]; } } });
+  const server = app.listen(0);
+  await new Promise(resolve => server.once('listening', resolve));
+  const { port } = server.address();
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/my-projects`, { headers: { cookie: signedCookie('123') } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(seen[0], { nip: '123' });
+    const body = await response.json();
+    assert.deepEqual(body, [{ id: 3, name: 'Web', status: 'active', priority: 'high', planStartDate: '2026-12-01', planEndDate: '2026-12-31', taskCount: 4, doneCount: 1, workspaceId: 1, workspaceName: 'Tim' }]);
+    const anonymous = await fetch(`http://127.0.0.1:${port}/api/my-projects`);
+    assert.equal(anonymous.status, 401);
+  } finally {
+    server.close();
+  }
+});
+
+test('my-tasks maps status, lateness and PIC for the signed-in employee only', async () => {
+  const seen = [];
+  const app = createApp({ secret: SECRET, pmsStore: { async listMyTasks(args) { seen.push(args); return [
+    { id: 5, title: 'Riset', status: 'pending', dueDate: new Date('2020-01-01T00:00:00Z'), picNip: '123', projectId: 3, projectName: 'Web', workspaceId: 1, workspaceName: 'Tim' },
+    { id: 6, title: 'Rilis', status: 'completed', dueDate: new Date('2030-01-01T00:00:00Z'), picNip: '999', projectId: 3, projectName: 'Web', workspaceId: 1, workspaceName: 'Tim' },
+  ]; } } });
+  const server = app.listen(0);
+  await new Promise(resolve => server.once('listening', resolve));
+  const { port } = server.address();
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/my-tasks`, { headers: { cookie: signedCookie('123') } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(seen[0], { nip: '123', all: false });
+    const body = await response.json();
+    assert.equal(body[0].late, true);
+    assert.equal(body[0].isPic, true);
+    assert.equal(body[0].dueDate, '2020-01-01');
+    assert.equal(body[1].status, 'done');
+    assert.equal(body[1].late, false);
+    assert.equal(body[1].isPic, false);
+    const anonymous = await fetch(`http://127.0.0.1:${port}/api/my-tasks`);
+    assert.equal(anonymous.status, 401);
+  } finally {
+    server.close();
+  }
+});
+
+test('my-members returns members of the signed-in employee workspaces with roles', async () => {
+  const seen = [];
+  const app = createApp({ secret: SECRET, pmsStore: { async listMyMembers(args) { seen.push(args); return [
+    { workspaceId: 1, workspaceName: 'Tim', nip: '123', name: 'Dewi  ', role: 'owner' },
+    { workspaceId: 1, workspaceName: 'Tim', nip: '456', name: null, role: 'member' },
+  ]; } } });
+  const server = app.listen(0);
+  await new Promise(resolve => server.once('listening', resolve));
+  const { port } = server.address();
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/my-members`, { headers: { cookie: signedCookie('123') } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(seen[0], { nip: '123' });
+    const body = await response.json();
+    assert.deepEqual(body[0], { workspaceId: 1, workspaceName: 'Tim', nip: '123', name: 'Dewi', role: 'owner' });
+    assert.equal(body[1].role, 'member');
+    assert.equal(body[1].name, null);
+    const anonymous = await fetch(`http://127.0.0.1:${port}/api/my-members`);
+    assert.equal(anonymous.status, 401);
+  } finally {
+    server.close();
+  }
+});
+
+async function withServer(app, fn) {
+  const server = app.listen(0);
+  await new Promise(resolve => server.once('listening', resolve));
+  try { await fn(`http://127.0.0.1:${server.address().port}`); } finally { server.close(); }
+}
+
+test('task status accepts in_progress and priority is validated', async () => {
+  const calls = [];
+  const app = createApp({ secret: SECRET, pmsStore: {
+    async getWorkspace() { return { workspaceId: 1, role: 'member' }; },
+    async updateTaskCompletion(args) { calls.push(args); return { taskId: 5, status: 'in_progress', actualEndDate: null, priority: 'high' }; },
+    async listProjectTasks() { return [{ taskId: 5, picNip: '123' }]; },
+  } });
+  await withServer(app, async url => {
+    const ok = await fetch(`${url}/api/workspaces/1/projects/1/tasks/5`, { method: 'PATCH', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ status: 'in_progress', actualEndDate: null }) });
+    assert.equal(ok.status, 200);
+    const body = await ok.json();
+    assert.equal(body.status, 'in_progress');
+    assert.equal(body.priority, 'high');
+    assert.equal(calls[0].status, 'in_progress');
+    const withDate = await fetch(`${url}/api/workspaces/1/projects/1/tasks/5`, { method: 'PATCH', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ status: 'in_progress', actualEndDate: '2026-12-01' }) });
+    assert.equal(withDate.status, 400);
+  });
+});
+
+test('task create rejects unknown priority and defaults to medium', async () => {
+  const created = [];
+  const app = createApp({ secret: SECRET, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }), pmsStore: {
+    async getWorkspace() { return { workspaceId: 1, role: 'owner' }; },
+    async createProjectTask(args) { created.push(args); return { taskId: 9, title: args.title, status: 'pending', priority: args.priority, planStartDate: args.planStartDate, planEndDate: args.planEndDate }; },
+  } });
+  await withServer(app, async url => {
+    const base = { title: 'Riset', planStartDate: '2026-12-01', planEndDate: '2026-12-02' };
+    const bad = await fetch(`${url}/api/workspaces/1/projects/1/tasks`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ ...base, priority: 'urgent' }) });
+    assert.equal(bad.status, 400);
+    const ok = await fetch(`${url}/api/workspaces/1/projects/1/tasks`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify(base) });
+    assert.equal(ok.status, 201);
+    assert.equal(created[0].priority, 'medium');
+    assert.equal(created[0].actorNip, '123');
+  });
+});
+
+test('project status can only be changed by the workspace owner', async () => {
+  const app = createApp({ secret: SECRET, pmsStore: {
+    async getWorkspace({ nip }) { return { workspaceId: 1, role: nip === '123' ? 'owner' : 'member' }; },
+    async updateProjectStatus({ projectId, status }) { return { projectId, name: 'Web', status }; },
+  } });
+  await withServer(app, async url => {
+    const patch = (nip, body) => fetch(`${url}/api/workspaces/1/projects/3/status`, { method: 'PATCH', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal((await patch('456', { status: 'done' })).status, 403);
+    assert.equal((await patch('123', { status: 'archived' })).status, 400);
+    const ok = await patch('123', { status: 'done' });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), { id: 3, status: 'done' });
+  });
+});
+
+test('workspace activity is returned newest first with parsed before and after values', async () => {
+  const app = createApp({ secret: SECRET, pmsStore: {
+    async getWorkspace() { return { workspaceId: 1, role: 'member' }; },
+    async listWorkspaceActivity({ workspaceId }) { assert.equal(workspaceId, 1); return [
+      { id: 2, projectId: 3, projectName: 'Web ', actorNip: '123', actorName: 'Dewi ', eventType: 'project_status_updated', beforeJson: '{"status":"planning"}', afterJson: '{"status":"done"}', occurredAt: new Date('2026-12-16T01:00:00Z') },
+      { id: 1, projectId: null, projectName: null, actorNip: '123', actorName: null, eventType: 'member_added', beforeJson: null, afterJson: 'not json', occurredAt: new Date('2026-12-15T01:00:00Z') },
+    ]; },
+  } });
+  await withServer(app, async url => {
+    const response = await fetch(`${url}/api/workspaces/1/activity`, { headers: { cookie: signedCookie('123') } });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body[0].projectName, 'Web');
+    assert.equal(body[0].actorName, 'Dewi');
+    assert.deepEqual(body[0].before, { status: 'planning' });
+    assert.deepEqual(body[0].after, { status: 'done' });
+    assert.equal(body[1].after, null);
+    assert.equal((await fetch(`${url}/api/workspaces/1/activity`)).status, 401);
+  });
+});

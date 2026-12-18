@@ -1,0 +1,8 @@
+PMS Login Assets
+
+Ilustrasi utama adalah PNG transparan yang dibuat ulang berdasarkan desain, bukan SVG atau potongan piksel persis dari desain. Logo, ikon, dan dekorasi adalah SVG terpisah yang dibuat ulang.
+
+Contoh React:
+<img src="/assets/ilustrasi-login.png" alt="Ilustrasi perencanaan proyek" />
+
+Tempatkan file di folder public/assets. Gunakan background-organik.svg sebagai latar dekoratif jika diperlukan. Teks PMS pada logo memakai font fallback Arial.
