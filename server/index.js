@@ -13,6 +13,12 @@ const BAD_REQUEST = 'Permintaan tidak valid.';
 function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStore, logger = console } = {}) {
   if (!secret || secret.length < 32) throw new Error('SESSION_SECRET must contain at least 32 characters');
   const app = express();
+  // Behind a reverse proxy (nginx in docker compose) req.ip is the proxy unless TRUST_PROXY sets how many hops to trust.
+  // Without it every user shares one login-limiter bucket. TRUST_PROXY: a hop count such as 1, "true", or an address list.
+  const trustProxy = process.env.TRUST_PROXY;
+  if (trustProxy) app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy === 'true' ? true : trustProxy);
+  // Session cookies are Secure in production; COOKIE_SECURE=false allows plain-http testing (e.g. http://host:3027).
+  const cookieSecure = () => process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === 'true' : process.env.NODE_ENV === 'production';
   const allowLogin = createLoginLimiter({ limit: 5, windowMs: 15 * 60 * 1000 });
   let poolPromise;
   let store = pmsStore;
@@ -87,7 +93,7 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
       const employee = await getEmployee(nip);
       if (!employee || employee.NIP !== nip || formatBirthDate(employee.BirthDate) !== password) return res.status(401).json({ error: GENERIC_ERROR });
       const maxAge = remember === true ? 7 * 24 * 60 * 60 * 1000 : undefined;
-      res.cookie(COOKIE, createSignedSession(nip, secret, Date.now(), remember === true), { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict', path: '/', ...(maxAge ? { maxAge } : {}) });
+      res.cookie(COOKIE, createSignedSession(nip, secret, Date.now(), remember === true), { httpOnly: true, secure: cookieSecure(), sameSite: 'strict', path: '/', ...(maxAge ? { maxAge } : {}) });
       return res.json({ ok: true });
     } catch { return res.status(503).json({ error: 'Layanan login sementara tidak tersedia.' }); }
   });
@@ -97,7 +103,7 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
     try { const employee = await getEmployee(nip); return res.json({ authenticated: true, nip, name: employee?.Name?.trim() || '', canCreateWorkspace: canCreateWorkspace(employee) }); }
     catch { return res.status(503).json({ authenticated: false }); }
   });
-  app.post('/api/auth/logout', (_req, res) => res.clearCookie(COOKIE, { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'strict', path: '/' }).json({ ok: true }));
+  app.post('/api/auth/logout', (_req, res) => res.clearCookie(COOKIE, { httpOnly: true, secure: cookieSecure(), sameSite: 'strict', path: '/' }).json({ ok: true }));
   app.get('/api/health', (_req, res) => res.json({ ok: true }));
 
   app.get('/api/dashboard', (req, res) => {
