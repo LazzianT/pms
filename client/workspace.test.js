@@ -44,6 +44,12 @@ test('marking a task done asks to confirm the actual start and end dates', () =>
   assert.match(dialog, /Alasan selesai melewati rencana/);
   assert.match(dialog, /Alasan wajib diisi karena task dimulai sebelum rencana/);
   assert.match(dialog, /Alasan wajib diisi karena task selesai melewati rencana/);
+  // Proof is required: files are uploaded from the dialog, and confirming without one is refused.
+  assert.match(dialog, /Unggah minimal 1 file evidence/);
+  assert.match(dialog, /ALLOWED_TYPES/);
+  assert.match(dialog, /evidenceBase/);
+  assert.match(workspace, /evidenceBase=\{`\/api\/workspaces\/\$\{workspaceId\}\/projects\/\$\{projectId\}\/tasks\/\$\{task\.id\}\/evidence`\}/);
+  assert.match(workspace, /Evidence:/);
   // Both entry points (Gantt checkbox and the Selesai status button) open the dialog instead of finishing at once.
   assert.match(workspace, /import \{ CompletionDialog \}/);
   assert.match(workspace, /setCompletingTask\(task\)/);

@@ -275,7 +275,29 @@ function createPmsStore({ pool, sql }) {
       const tasks = await query(pool, "SELECT t.task_id AS taskId, t.title, t.description, t.status, t.priority, t.plan_start_date AS planStartDate, t.plan_end_date AS planEndDate, t.actual_start_at AS actualStartDate, t.actual_end_at AS actualEndDate, t.actual_start_reason AS actualStartReason, t.actual_end_reason AS actualEndReason, t.created_at AS createdAt, t.updated_at AS updatedAt, t.pic_nip AS picNip, e.Name AS picName, dep.NamaDepartemen AS picDepartment FROM dbo.pms_task t JOIN dbo.pms_project p ON p.project_id = t.project_id LEFT JOIN dbo.hris_Employee e ON e.NIP = t.pic_nip OUTER APPLY (SELECT TOP (1) RTRIM(m.NamaDepartemen) AS NamaDepartemen FROM dbo.MASCOSTCENTER m WHERE RTRIM(m.DepartID) = RTRIM(e.DepartID) ORDER BY m.compcode) dep WHERE p.workspace_id = @workspaceId AND p.project_id = @projectId AND p.archived_at IS NULL AND t.archived_at IS NULL ORDER BY t.plan_start_date, t.task_id", [['workspaceId', workspaceIdType, workspaceId], ['projectId', workspaceIdType, projectId]]);
       for (const task of tasks) task.picName = task.picName ? String(task.picName).trim() : null;
       for (const task of tasks) task.activities = await query(pool, 'SELECT task_activity_id AS activityId, actor_nip AS actorNip, event_type AS eventType, before_json AS beforeJson, after_json AS afterJson, occurred_at AS occurredAt FROM dbo.pms_task_activity WHERE task_id = @taskId ORDER BY occurred_at DESC, task_activity_id DESC', [['taskId', workspaceIdType, task.taskId]]);
+      for (const task of tasks) task.evidence = await this.listTaskEvidence({ taskId: task.taskId });
       return tasks;
+    },
+    // Task evidence (dbo.pms_task_evidence, migration 006). The files are kept on disk by the server.
+    async listTaskEvidence({ taskId }) {
+      return query(pool, 'SELECT evidence_id AS id, original_name AS name, stored_name AS storedName, content_type AS type, size_bytes AS size, uploaded_by AS uploadedBy, uploaded_at AS uploadedAt FROM dbo.pms_task_evidence WHERE task_id = @taskId ORDER BY evidence_id', [['taskId', workspaceIdType, taskId]]);
+    },
+    async getTaskBasics({ workspaceId, projectId, taskId }) {
+      const [task] = await query(pool, 'SELECT t.task_id AS taskId, t.status, t.pic_nip AS picNip FROM dbo.pms_task t JOIN dbo.pms_project p ON p.project_id = t.project_id WHERE t.task_id = @taskId AND t.project_id = @projectId AND p.workspace_id = @workspaceId AND p.archived_at IS NULL AND t.archived_at IS NULL', [['workspaceId', workspaceIdType, workspaceId], ['projectId', workspaceIdType, projectId], ['taskId', workspaceIdType, taskId]]);
+      return task || null;
+    },
+    // Inserts only while the task still exists and has fewer than maxFiles files, so two uploads cannot exceed the limit together.
+    async addTaskEvidence({ workspaceId, projectId, taskId, originalName, storedName, contentType, sizeBytes, uploadedBy, maxFiles }) {
+      const [row] = await query(pool, 'INSERT INTO dbo.pms_task_evidence (task_id, original_name, stored_name, content_type, size_bytes, uploaded_by) OUTPUT INSERTED.evidence_id AS id, INSERTED.original_name AS name, INSERTED.stored_name AS storedName, INSERTED.content_type AS type, INSERTED.size_bytes AS size, INSERTED.uploaded_by AS uploadedBy, INSERTED.uploaded_at AS uploadedAt SELECT @taskId, @originalName, @storedName, @contentType, @sizeBytes, @uploadedBy WHERE EXISTS (SELECT 1 FROM dbo.pms_task t JOIN dbo.pms_project p ON p.project_id = t.project_id WHERE t.task_id = @taskId AND t.project_id = @projectId AND p.workspace_id = @workspaceId AND p.archived_at IS NULL AND t.archived_at IS NULL) AND (SELECT COUNT(*) FROM dbo.pms_task_evidence WHERE task_id = @taskId) < @maxFiles', [['workspaceId', workspaceIdType, workspaceId], ['projectId', workspaceIdType, projectId], ['taskId', workspaceIdType, taskId], ['originalName', sql.NVarChar(200), originalName], ['storedName', sql.VarChar(80), storedName], ['contentType', sql.VarChar(100), contentType], ['sizeBytes', sql.Int, sizeBytes], ['uploadedBy', nipType, uploadedBy], ['maxFiles', sql.Int, maxFiles]]);
+      return row || null;
+    },
+    async getTaskEvidence({ taskId, evidenceId }) {
+      const [row] = await query(pool, 'SELECT evidence_id AS id, original_name AS name, stored_name AS storedName, content_type AS type, size_bytes AS size FROM dbo.pms_task_evidence WHERE evidence_id = @evidenceId AND task_id = @taskId', [['evidenceId', workspaceIdType, evidenceId], ['taskId', workspaceIdType, taskId]]);
+      return row || null;
+    },
+    async deleteTaskEvidence({ taskId, evidenceId }) {
+      const [row] = await query(pool, 'DELETE FROM dbo.pms_task_evidence OUTPUT DELETED.stored_name AS storedName WHERE evidence_id = @evidenceId AND task_id = @taskId', [['evidenceId', workspaceIdType, evidenceId], ['taskId', workspaceIdType, taskId]]);
+      return row || null;
     },
     async createProjectTask({ workspaceId, projectId, title, description = '', planStartDate, planEndDate, picNip = null, priority = 'medium', actorNip = null }) {
       const tx = pool.transaction(); await tx.begin();

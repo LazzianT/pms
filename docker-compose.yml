@@ -23,6 +23,10 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-1}
       # Leave unset behind HTTPS. Set to false only to test over plain http://host:3027.
       COOKIE_SECURE: ${COOKIE_SECURE:-}
+      # Task evidence files. The named volume below keeps them across redeploys; back it up with the database.
+      UPLOAD_DIR: /app/uploads
+    volumes:
+      - pms_uploads:/app/uploads
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/auth/me').then(() => process.exit(0), () => process.exit(1))"]
       interval: 15s
@@ -40,3 +44,6 @@ services:
         condition: service_healthy
     ports:
       - "3027:80"
+
+volumes:
+  pms_uploads:

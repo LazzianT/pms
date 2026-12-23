@@ -12,3 +12,6 @@ artifacts/
 .impeccable/
 .superpowers/
 BMC Gantt Minimalist Chart Logo.png
+
+# evidence files uploaded at runtime
+uploads/

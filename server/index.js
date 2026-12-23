@@ -3,14 +3,16 @@
 const express = require('express');
 const sql = require('mssql');
 const path = require('node:path');
+const fsp = require('node:fs/promises');
 const { createSignedSession, verifySignedSession, createLoginLimiter, formatBirthDate } = require('./auth');
 const { createPmsStore } = require('./pms-store');
+const { MAX_BYTES, MAX_FILES, detectType, cleanName, storedNameFor, validStoredName } = require('./evidence');
 
 const COOKIE = 'pms_session';
 const GENERIC_ERROR = 'NIP atau kata sandi tidak sesuai.';
 const BAD_REQUEST = 'Permintaan tidak valid.';
 
-function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStore, logger = console } = {}) {
+function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStore, logger = console, uploadDir = process.env.UPLOAD_DIR || path.join(__dirname, '..', 'uploads') } = {}) {
   if (!secret || secret.length < 32) throw new Error('SESSION_SECRET must contain at least 32 characters');
   const app = express();
   // Behind a reverse proxy (nginx in docker compose) req.ip is the proxy unless TRUST_PROXY sets how many hops to trust.
@@ -65,7 +67,9 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
   const PRIORITIES = ['high', 'medium', 'low'];
   const PROJECT_STATUSES = ['planning', 'active', 'done'];
   const validPriority = value => value === undefined || PRIORITIES.includes(value);
-  const taskShape = task => ({ id: task.taskId ?? task.id, title: task.title, description: task.description ?? '', status: taskStatusOf(task.status), priority: task.priority ?? 'medium', planStartDate: task.planStartDate, planEndDate: task.planEndDate, actualStartDate: task.actualStartDate ?? null, actualEndDate: task.actualEndDate ?? null, actualStartReason: task.actualStartReason ?? null, actualEndReason: task.actualEndReason ?? null, activities: task.activities ?? [], picNip: task.picNip ?? null, picName: task.picName ?? null, picDepartment: task.picDepartment ?? null });
+  const taskShape = task => ({ id: task.taskId ?? task.id, title: task.title, description: task.description ?? '', status: taskStatusOf(task.status), priority: task.priority ?? 'medium', planStartDate: task.planStartDate, planEndDate: task.planEndDate, actualStartDate: task.actualStartDate ?? null, actualEndDate: task.actualEndDate ?? null, actualStartReason: task.actualStartReason ?? null, actualEndReason: task.actualEndReason ?? null, activities: task.activities ?? [], evidence: (task.evidence ?? []).map(row => evidenceShape(row)), picNip: task.picNip ?? null, picName: task.picName ?? null, picDepartment: task.picDepartment ?? null });
+  // Client-facing evidence record. The stored (on-disk) name never leaves the server.
+  const evidenceShape = row => ({ id: Number(row.id), name: row.name, type: row.type, size: Number(row.size), uploadedBy: row.uploadedBy, uploadedAt: row.uploadedAt });
   const validDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
   const workspaceId = value => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
   const projectShape = p => ({ id: p.projectId ?? p.id, workspaceId: p.workspaceId, name: p.name, description: p.description, ownerNip: p.ownerNip, status: p.status });
@@ -323,6 +327,8 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
         storedStartReason = early ? startReason : null;
         storedEndReason = late ? endReason : null;
       }
+      // A task is only finished with proof: at least one evidence file must already be attached.
+      if (finishing && !(await db.listTaskEvidence({ taskId })).length) return res.status(400).json({ error: 'Evidence wajib diunggah sebelum task ditandai selesai.' });
       const task = await db.updateTaskCompletion({ workspaceId: id, projectId, taskId, actorNip: nip, status, actualStartDate, actualEndDate, actualStartReason: storedStartReason, actualEndReason: storedEndReason });
       return task ? res.json(taskShape(task)) : res.status(404).json({ error: 'Not found.' });
     });
@@ -344,6 +350,75 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
       if (w.role !== 'owner') return res.status(403).json({ error: 'Forbidden.' });
       const project = await db.updateProjectStatus({ workspaceId: id, projectId, status, actorNip: nip });
       return project ? res.json({ id: project.projectId, status: project.status }) : res.status(404).json({ error: 'Not found.' });
+    });
+  });
+  // ---- Task evidence: JPG, PNG, WebP or PDF up to 5 MB, at most 5 per task. Files live on disk, metadata in the database. ----
+  const EVIDENCE_PATH = '/api/workspaces/:workspaceId/projects/:projectId/tasks/:taskId/evidence';
+  const requireSession = (req, res, next) => { if (authenticated(req, res)) next(); };
+  const evidenceFile = (taskId, storedName) => path.join(uploadDir, String(taskId), storedName);
+  // Resolves ids, workspace access and the task. With manage, the caller must also be an owner or the PIC (who may finish the task).
+  async function evidenceTask(req, res, nip, { manage }) {
+    const id = workspaceId(req.params.workspaceId), projectId = workspaceId(req.params.projectId), taskId = workspaceId(req.params.taskId);
+    if (!id || !projectId || !taskId) { res.status(404).json({ error: 'Not found.' }); return null; }
+    const db = await getStore();
+    const w = await workspace(req, res, db, nip, id); if (!w) return null;
+    const task = await db.getTaskBasics({ workspaceId: id, projectId, taskId });
+    if (!task) { res.status(404).json({ error: 'Not found.' }); return null; }
+    if (manage && w.role !== 'owner' && task.picNip !== nip) { res.status(403).json({ error: 'Forbidden.' }); return null; }
+    return { db, id, projectId, taskId, task };
+  }
+  app.get(EVIDENCE_PATH, (req, res) => {
+    const nip = authenticated(req, res); if (!nip) return;
+    return handle(res, async () => {
+      const ctx = await evidenceTask(req, res, nip, { manage: false }); if (!ctx) return;
+      res.json((await ctx.db.listTaskEvidence({ taskId: ctx.taskId })).map(evidenceShape));
+    });
+  });
+  // The session is checked before the body is read so anonymous requests cannot make the server buffer 5 MB.
+  app.post(EVIDENCE_PATH, requireSession, express.raw({ type: () => true, limit: MAX_BYTES }), (req, res) => {
+    const nip = authenticated(req, res); if (!nip) return;
+    const body = req.body;
+    if (!Buffer.isBuffer(body) || !body.length) return res.status(400).json({ error: 'File kosong.' });
+    const kind = detectType(body);
+    if (!kind) return res.status(400).json({ error: 'Jenis file tidak didukung. Gunakan JPG, PNG, WebP, atau PDF.' });
+    return handle(res, async () => {
+      const ctx = await evidenceTask(req, res, nip, { manage: true }); if (!ctx) return;
+      if (taskStatusOf(ctx.task.status) === 'done') return res.status(409).json({ error: 'Task sudah selesai. Buka kembali task untuk mengubah evidence.' });
+      if ((await ctx.db.listTaskEvidence({ taskId: ctx.taskId })).length >= MAX_FILES) return res.status(409).json({ error: `Maksimal ${MAX_FILES} file evidence per task.` });
+      const storedName = storedNameFor(kind.ext), file = evidenceFile(ctx.taskId, storedName);
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, body, { flag: 'wx' });
+      let row;
+      try {
+        row = await ctx.db.addTaskEvidence({ workspaceId: ctx.id, projectId: ctx.projectId, taskId: ctx.taskId, originalName: cleanName(req.headers['x-file-name']), storedName, contentType: kind.type, sizeBytes: body.length, uploadedBy: nip, maxFiles: MAX_FILES });
+      } catch (error) { await fsp.unlink(file).catch(() => {}); throw error; }
+      if (!row) { await fsp.unlink(file).catch(() => {}); return res.status(409).json({ error: `Maksimal ${MAX_FILES} file evidence per task.` }); }
+      res.status(201).json(evidenceShape(row));
+    });
+  });
+  app.delete(`${EVIDENCE_PATH}/:evidenceId`, (req, res) => {
+    const nip = authenticated(req, res); if (!nip) return;
+    const evidenceId = workspaceId(req.params.evidenceId); if (!evidenceId) return res.status(404).json({ error: 'Not found.' });
+    return handle(res, async () => {
+      const ctx = await evidenceTask(req, res, nip, { manage: true }); if (!ctx) return;
+      // A finished task keeps its proof; reopen it first to change the files.
+      if (taskStatusOf(ctx.task.status) === 'done') return res.status(409).json({ error: 'Task sudah selesai. Buka kembali task untuk mengubah evidence.' });
+      const removed = await ctx.db.deleteTaskEvidence({ taskId: ctx.taskId, evidenceId });
+      if (!removed) return res.status(404).json({ error: 'Not found.' });
+      if (validStoredName(removed.storedName)) await fsp.unlink(evidenceFile(ctx.taskId, removed.storedName)).catch(() => {});
+      res.json({ ok: true });
+    });
+  });
+  app.get(`${EVIDENCE_PATH}/:evidenceId/file`, (req, res) => {
+    const nip = authenticated(req, res); if (!nip) return;
+    const evidenceId = workspaceId(req.params.evidenceId); if (!evidenceId) return res.status(404).json({ error: 'Not found.' });
+    return handle(res, async () => {
+      const ctx = await evidenceTask(req, res, nip, { manage: false }); if (!ctx) return;
+      const row = await ctx.db.getTaskEvidence({ taskId: ctx.taskId, evidenceId });
+      if (!row || !validStoredName(row.storedName)) return res.status(404).json({ error: 'Not found.' });
+      // Served with the type detected at upload, never sniffed. Images also get a locked-down CSP.
+      const headers = { 'Content-Type': row.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=3600', 'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(row.name)}`, ...(row.type.startsWith('image/') ? { 'Content-Security-Policy': "default-src 'none'; sandbox" } : {}) };
+      res.sendFile(evidenceFile(ctx.taskId, row.storedName), { headers, dotfiles: 'deny' }, error => { if (error && !res.headersSent) res.status(404).json({ error: 'Not found.' }); });
     });
   });
   app.get('/api/workspaces/:workspaceId/activity', (req, res) => {

@@ -9,6 +9,9 @@ RUN npm ci --omit=dev
 
 COPY server ./server
 
+# Evidence uploads. The folder must belong to the non-root user so a fresh named volume mounted here is writable.
+RUN mkdir -p /app/uploads && chown node:node /app/uploads
+
 USER node
 EXPOSE 3000
 CMD ["node", "server/index.js"]

@@ -1,9 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+// Evidence uploads land in a throwaway folder (createApp reads UPLOAD_DIR when it starts).
+const UPLOAD_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pms-evidence-'));
+process.env.UPLOAD_DIR = UPLOAD_ROOT;
+test.after(() => fs.rmSync(UPLOAD_ROOT, { recursive: true, force: true }));
 const { createApp } = require('./index.js');
 const { createSignedSession } = require('./auth.js');
 const SECRET = 'test-secret-that-is-long-enough-for-hmac';
 const signedCookie = nip => `pms_session=${createSignedSession(nip, SECRET)}`;
+// Smallest bytes the server accepts as a PNG (it checks the signature, not the whole image).
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 1)]);
+const uploadEvidence = (url, base, taskId, nip, { body = PNG, name = 'bukti.png', type = 'image/png' } = {}) => fetch(`${url}${base}/${taskId}/evidence`, { method: 'POST', headers: { cookie: signedCookie(nip), 'content-type': type, 'x-file-name': encodeURIComponent(name) }, body });
 
 function memoryStore() {
   const workspaces = [];
@@ -11,8 +21,14 @@ function memoryStore() {
   const members = new Map();
   const tasks = [];
   const activities = [];
+  const evidence = [];
   return {
-    workspaces, projects, members, tasks, activities,
+    workspaces, projects, members, tasks, activities, evidence,
+    async listTaskEvidence({ taskId }) { return evidence.filter(row => row.taskId === taskId); },
+    async getTaskBasics({ workspaceId, projectId, taskId }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return null; const task = tasks.find(t => t.taskId === taskId && t.projectId === projectId); return task ? { taskId, status: task.status === 'done' ? 'completed' : task.status, picNip: task.picNip ?? null } : null; },
+    async addTaskEvidence({ taskId, originalName, storedName, contentType, sizeBytes, uploadedBy, maxFiles }) { if (evidence.filter(row => row.taskId === taskId).length >= maxFiles) return null; const row = { id: evidence.length + 1, taskId, name: originalName, storedName, type: contentType, size: sizeBytes, uploadedBy, uploadedAt: new Date() }; evidence.push(row); return row; },
+    async getTaskEvidence({ taskId, evidenceId }) { return evidence.find(row => row.id === evidenceId && row.taskId === taskId) || null; },
+    async deleteTaskEvidence({ taskId, evidenceId }) { const index = evidence.findIndex(row => row.id === evidenceId && row.taskId === taskId); return index < 0 ? null : evidence.splice(index, 1)[0]; },
     async listWorkspaces(nip, { all = false } = {}) { if (all) return workspaces.map(w => ({ ...w, role: 'owner' })); return workspaces.filter(w => members.get(w.workspaceId)?.has(nip)).map(w => ({ ...w, role: members.get(w.workspaceId).get(nip) })); },
     async createWorkspace({ name, description, ownerNip }) { const w = { workspaceId: workspaces.length + 1, name, description }; workspaces.push(w); members.set(w.workspaceId, new Map([[ownerNip, 'owner']])); return w; },
     async getWorkspaceMembers({ workspaceId }) { return [...(members.get(workspaceId) || [])].map(([nip, role]) => ({ nip, role })); },
@@ -298,6 +314,11 @@ test('project task API scopes reads and enforces owner task management and membe
     assert.equal((await patch('456', { status: 'done', actualEndDate: '2026-12-05' })).status, 400, 'finishing needs the actual start date too');
     assert.equal((await patch('456', { status: 'done', actualStartDate: '2026-12-06', actualEndDate: '2026-12-05' })).status, 400, 'start after end');
     assert.equal((await patch('456', { status: 'planning', actualStartDate: '2026-12-01' })).status, 400, 'only a finished task carries dates');
+    // Proof comes first: without evidence the task cannot be finished, even with valid dates.
+    const noProof = await patch('456', { status: 'done', actualStartDate: '2026-12-03', actualEndDate: '2026-12-05' });
+    assert.equal(noProof.status, 400);
+    assert.match((await noProof.json()).error, /Evidence wajib/);
+    assert.equal((await uploadEvidence(url, base, taskId, '456')).status, 201);
     const finished = await patch('456', { status: 'done', actualStartDate: '2026-12-03', actualEndDate: '2026-12-05' });
     assert.equal(finished.status, 200);
     assert.equal((await finished.json()).actualStartDate, '2026-12-03');
@@ -569,6 +590,7 @@ test('finishing a task early or late needs a reason, and reasons are kept only f
     const created = await post(base, '123', { title: 'Review', description: '', planStartDate: '2026-12-02', planEndDate: '2026-12-10', picNip: '456' });
     const taskId = (await created.json()).id;
     const patch = (nip, value) => fetch(`${url}${base}/${taskId}`, { method: 'PATCH', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(value) });
+    assert.equal((await uploadEvidence(url, base, taskId, '456')).status, 201);
     const done = (extra) => ({ status: 'done', actualStartDate: '2026-12-03', actualEndDate: '2026-12-05', ...extra });
 
     // Inside the plan: no reason needed, and a stray reason is dropped.
@@ -645,5 +667,80 @@ test('department 0700 sees and manages every workspace without being a member; o
     assert.equal((await call('GET', '/api/workspaces/1', '3333')).status, 200);
     assert.equal((await call('PATCH', '/api/workspaces/1', '3333', { name: 'x' })).status, 403);
     assert.equal((await call('POST', '/api/workspaces/1/members/5555', '3333', { nip: '5555' })).status, 403);
+  });
+});
+
+test('task evidence: only images and PDFs up to 5 MB, five per task, managed by owner or PIC, viewed by members', async () => {
+  const store = memoryStore();
+  const depart = { '123': '0700', '456': '0200', '789': '0200', '321': '0200' };
+  const ownDir = fs.mkdtempSync(path.join(UPLOAD_ROOT, 'case-'));
+  const app = createApp({ secret: SECRET, pmsStore: store, uploadDir: ownDir, queryEmployee: async nip => ({ NIP: nip, DepartID: depart[nip] || '0200' }) });
+  await withServer(app, async url => {
+    const post = (path, nip, value) => fetch(`${url}${path}`, { method: 'POST', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(value) });
+    await post('/api/workspaces', '123', { name: 'Team' });
+    await post('/api/workspaces/1/members/456', '123', { nip: '456' });
+    await post('/api/workspaces/1/members/321', '123', { nip: '321' });
+    await post('/api/workspaces/1/projects', '123', { name: 'Project', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31' });
+    const base = '/api/workspaces/1/projects/1/tasks';
+    const created = await post(base, '123', { title: 'Review', description: '', planStartDate: '2026-12-02', planEndDate: '2026-12-10', picNip: '456' });
+    const taskId = (await created.json()).id;
+    const evidenceUrl = `${base}/${taskId}/evidence`;
+    const pdf = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(40, 32)]);
+
+    // Must be signed in, and only the owner or the PIC may upload.
+    assert.equal((await fetch(`${url}${evidenceUrl}`, { method: 'POST', body: PNG })).status, 401);
+    assert.equal((await uploadEvidence(url, base, taskId, '321')).status, 403, 'a member who is not the PIC');
+    assert.equal((await uploadEvidence(url, base, taskId, '789')).status, 404, 'not a member');
+
+    // Content is checked, not the declared type or the file name.
+    const text = await uploadEvidence(url, base, taskId, '456', { body: Buffer.from('<script>alert(1)</script>'), name: 'x.png', type: 'image/png' });
+    assert.equal(text.status, 400);
+    assert.match((await text.json()).error, /tidak didukung/);
+    assert.equal((await uploadEvidence(url, base, taskId, '456', { body: Buffer.alloc(0) })).status, 400, 'empty file');
+    assert.equal((await uploadEvidence(url, base, taskId, '456', { body: Buffer.concat([PNG, Buffer.alloc(5 * 1024 * 1024)]) })).status, 413, 'over 5 MB');
+
+    // A PNG and a PDF are accepted; the display name is cleaned and the disk name is random.
+    const png = await uploadEvidence(url, base, taskId, '456', { name: '../../etc/bukti kerja.png' });
+    assert.equal(png.status, 201);
+    const pngBody = await png.json();
+    assert.equal(pngBody.type, 'image/png');
+    assert.equal(pngBody.name, '.._.._etc_bukti kerja.png'.replace(/^\.+/, ''));
+    assert.equal(pngBody.storedName, undefined, 'the disk name is never sent to the client');
+    const pdfRes = await uploadEvidence(url, base, taskId, '456', { body: pdf, name: 'laporan.pdf', type: 'application/pdf' });
+    assert.equal(pdfRes.status, 201);
+    assert.equal((await pdfRes.json()).type, 'application/pdf');
+    const onDisk = fs.readdirSync(path.join(ownDir, String(taskId)));
+    assert.equal(onDisk.length, 2);
+    assert.ok(onDisk.every(name => /^[0-9a-f-]{36}\.(png|pdf)$/.test(name)));
+
+    // Members can list and open the files; outsiders cannot.
+    const listed = await (await fetch(`${url}${evidenceUrl}`, { headers: { cookie: signedCookie('321') } })).json();
+    assert.deepEqual(listed.map(item => item.name), [pngBody.name, 'laporan.pdf']);
+    const file = await fetch(`${url}${evidenceUrl}/${pngBody.id}/file`, { headers: { cookie: signedCookie('321') } });
+    assert.equal(file.status, 200);
+    assert.equal(file.headers.get('content-type'), 'image/png');
+    assert.equal(file.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(file.headers.get('content-security-policy'), /sandbox/);
+    assert.ok(Buffer.from(await file.arrayBuffer()).equals(PNG));
+    assert.equal((await fetch(`${url}${evidenceUrl}/${pngBody.id}/file`, { headers: { cookie: signedCookie('789') } })).status, 404);
+    assert.equal((await fetch(`${url}${evidenceUrl}/${pngBody.id}/file`)).status, 401);
+
+    // The limit is five files per task.
+    for (let i = 0; i < 3; i++) assert.equal((await uploadEvidence(url, base, taskId, '456')).status, 201);
+    const sixth = await uploadEvidence(url, base, taskId, '456');
+    assert.equal(sixth.status, 409);
+    assert.match((await sixth.json()).error, /Maksimal 5/);
+
+    // Remove one, then finish; afterwards the proof is locked until the task is reopened.
+    const del = (nip, id) => fetch(`${url}${evidenceUrl}/${id}`, { method: 'DELETE', headers: { cookie: signedCookie(nip) } });
+    assert.equal((await del('321', pngBody.id)).status, 403);
+    assert.equal((await del('456', pngBody.id)).status, 200);
+    assert.equal(fs.readdirSync(path.join(ownDir, String(taskId))).length, 4, 'the file is deleted from disk too');
+    const patch = (nip, value) => fetch(`${url}${base}/${taskId}`, { method: 'PATCH', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(value) });
+    assert.equal((await patch('456', { status: 'done', actualStartDate: '2026-12-03', actualEndDate: '2026-12-05' })).status, 200);
+    assert.equal((await uploadEvidence(url, base, taskId, '456')).status, 409, 'no upload to a finished task');
+    assert.equal((await del('456', 3)).status, 409, 'no delete from a finished task');
+    assert.equal((await patch('456', { status: 'planning', actualStartDate: null, actualEndDate: null })).status, 200);
+    assert.equal((await del('456', 3)).status, 200, 'allowed again after reopening');
   });
 });

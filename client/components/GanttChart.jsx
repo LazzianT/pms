@@ -69,6 +69,7 @@ function GanttTip({ item, today, x, y }) {
   return createPortal(<div className={`gantt-tip is-${x > window.innerWidth / 2 ? 'left' : 'right'} is-${y > window.innerHeight / 2 ? 'up' : 'down'}`} role="tooltip" style={{ left: x, top: y }}>
     <div className="gantt-tip-head"><strong>{task.title}</strong><span className={`gantt-tip-status is-${kind}`}>{label}</span></div>
     {task.picName && <p className="gantt-tip-pic">PIC: {task.picName}</p>}
+    {task.evidence?.length > 0 && <p className="gantt-tip-pic">Evidence: {task.evidence.length} file</p>}
     <table className="gantt-tip-table">
       <thead><tr><th scope="col"><span className="sr-only">Jenis</span></th><th scope="col">Mulai</th><th scope="col">Selesai</th><th scope="col">Durasi</th></tr></thead>
       <tbody>

@@ -158,6 +158,22 @@
 .completion-modal .completion-plan { margin: 2px 0 16px; color: var(--muted); font-size: 13px; }
 .completion-modal .workspace-modal-form > .workspace-message { grid-column: 1 / -1; margin: 0; }
 .completion-modal .workspace-modal-form > .completion-reason { grid-column: 1 / -1; }
+.completion-modal .workspace-modal-form > .completion-evidence { grid-column: 1 / -1; display: grid; gap: 6px; }
+.completion-evidence-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; font-weight: 650; }
+.completion-evidence-head small { color: var(--muted); font-weight: 400; }
+.completion-pick { min-height: 34px; display: inline-flex; align-items: center; gap: 6px; padding: 0 12px; }
+.completion-file-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.completion-evidence-hint { margin: 0; color: var(--muted); font-size: 12px; }
+.completion-files { display: grid; gap: 6px; margin: 4px 0 0; padding: 0; list-style: none; }
+.completion-files li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink-2); }
+.completion-files li.is-error { border-color: #e9a19d; background: #fff6f5; }
+.completion-files li.is-uploading { opacity: .7; }
+.completion-file-name { min-width: 0; flex: 1; display: grid; gap: 1px; }
+.completion-file-name strong { overflow: hidden; color: var(--ink); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.completion-file-name small { color: var(--muted); font-size: 12px; }
+.completion-files li.is-error .completion-file-name small { color: #a12626; }
+.task-evidence { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 4px 0 0; color: var(--ink-2); font-size: 12.5px; }
+.task-evidence a { color: var(--blue-ink); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
 .completion-reason textarea { width: 100%; min-height: 64px; box-sizing: border-box; padding: 10px 12px; border: 1px solid #c9ccc6; border-radius: 8px; background: #fff; color: var(--ink); font: inherit; font-weight: 400; line-height: 1.4; resize: vertical; transition: border-color 140ms ease, box-shadow 140ms ease; }
 .completion-reason textarea:hover:not(:focus-visible) { border-color: #9aa0a8; }
 .completion-reason textarea:focus-visible { border-color: var(--blue); box-shadow: 0 0 0 4px #2f6fd11f; outline: none; }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, CalendarDays, CheckSquare, CircleCheck, ChevronsUpDown, Folder, LayoutGrid, LogOut, Menu, Pencil, Plus, Sunrise, Trash2, TriangleAlert, Users, UserRound, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CalendarDays, CheckSquare, CircleCheck, ChevronsUpDown, Folder, LayoutGrid, LogOut, Menu, Paperclip, Pencil, Plus, Sunrise, Trash2, TriangleAlert, Users, UserRound, X } from 'lucide-react';
 import { DateField, SelectField } from './components/FormControls';
 import { GanttChart } from './components/GanttChart';
 import { CompletionDialog } from './components/CompletionDialog';
@@ -84,7 +84,7 @@ function WorkspaceRenameInline({ name, busy, onSave, onCancel }) {
   </form>;
 }
 
-function TaskStatusControl({ task, busy, onEdit }) {
+function TaskStatusControl({ task, busy, onEdit, evidenceBase }) {
   const [completing, setCompleting] = useState(false);
   const done = task.status === 'done';
   return <div className="task-status-control">
@@ -95,7 +95,7 @@ function TaskStatusControl({ task, busy, onEdit }) {
         if (task.status !== value) onEdit(task.id, { status: value, actualStartDate: null, actualEndDate: null });
       }}>{label}</button>)}
     </div>
-    {completing && !done && <CompletionDialog task={task} busy={busy} onCancel={() => setCompleting(false)} onConfirm={dates => { setCompleting(false); onEdit(task.id, { status: 'done', ...dates }); }} />}
+    {completing && !done && <CompletionDialog task={task} evidenceBase={evidenceBase} busy={busy} onCancel={() => setCompleting(false)} onConfirm={dates => { setCompleting(false); onEdit(task.id, { status: 'done', ...dates }); }} />}
   </div>;
 }
 
@@ -441,7 +441,7 @@ function ProjectDetail({ workspaceId, workspaceName, team, nip, canManage, proje
           <button type="button" role="tab" id="tab-tasks" aria-selected={tab === 'tasks'} aria-controls="panel-tasks" className={tab === 'tasks' ? 'is-active' : ''} onClick={() => setTab('tasks')}>Daftar task</button>
         </div>
         {tab === 'tasks' ? <div key="tasks" className="project-tab-panel" id="panel-tasks" role="tabpanel" aria-labelledby="tab-tasks">{taskPanel}</div> : <div key="timeline" className="project-tab-panel" id="panel-timeline" role="tabpanel" aria-labelledby="tab-timeline">{loading ? <p aria-live="polite" className="ws-empty">Memuat task...</p> : <GanttChart tasks={tasks} editable={manager} title={project?.name || 'Timeline proyek'} workspaceName={workspaceName} team={team} onUpdateDates={(task, planStartDate, planEndDate) => onEdit(task.id, { title: task.title, description: task.description || '', planStartDate, planEndDate, picNip: task.picNip || '' })} canToggle={task => owner || task.picNip === nip} onToggleDone={task => { if (task.status === 'done') onEdit(task.id, { status: 'planning', actualStartDate: null, actualEndDate: null }); else setCompletingTask(task); }} onDelete={task => { if (window.confirm(`Hapus task ${task.title}?`)) onDelete(task.id); }} />}</div>}
-        {completingTask && <CompletionDialog task={completingTask} busy={busy} onCancel={() => setCompletingTask(null)} onConfirm={dates => { const target = completingTask; setCompletingTask(null); onEdit(target.id, { status: 'done', ...dates }); }} />}
+        {completingTask && <CompletionDialog task={completingTask} evidenceBase={`/api/workspaces/${workspaceId}/projects/${project?.id}/tasks/${completingTask.id}/evidence`} busy={busy} onCancel={() => setCompletingTask(null)} onConfirm={dates => { const target = completingTask; setCompletingTask(null); onEdit(target.id, { status: 'done', ...dates }); }} />}
       </div>
     </div>
   </section>;
@@ -494,7 +494,7 @@ function TaskForm({ workspaceId, task = null, busy, onSubmit, onCancel }) {
   </form>;
 }
 
-function TaskPanel({ workspaceId, role, canCreate, tasks, loading, busy, onCreate, onEdit, onDelete }) {
+function TaskPanel({ workspaceId, projectId, role, canCreate, tasks, loading, busy, onCreate, onEdit, onDelete }) {
   const [editing, setEditing] = useState(null);
   const [formKey, setFormKey] = useState(0);
   const today = todayIso();
@@ -536,8 +536,9 @@ function TaskPanel({ workspaceId, role, canCreate, tasks, loading, busy, onCreat
         <p className="task-meta"><CalendarDays size={13} aria-hidden="true" />{task.planStartDate?.slice(0, 10)} – {task.planEndDate?.slice(0, 10)}{task.actualEndDate && <span> · Aktual {task.actualStartDate ? `${task.actualStartDate.slice(0, 10)} – ` : 'selesai '}{task.actualEndDate.slice(0, 10)}</span>}</p>
         {task.actualStartReason && <p className="task-reason"><strong>Alasan mulai lebih awal:</strong> {task.actualStartReason}</p>}
         {task.actualEndReason && <p className="task-reason"><strong>Alasan melewati rencana:</strong> {task.actualEndReason}</p>}
+        {task.evidence?.length > 0 && <p className="task-evidence"><Paperclip size={13} aria-hidden="true" /><strong>Evidence:</strong>{task.evidence.map(file => <a key={file.id} href={`/api/workspaces/${workspaceId}/projects/${projectId}/tasks/${task.id}/evidence/${file.id}/file`} target="_blank" rel="noreferrer" title={`Buka ${file.name}`}>{file.name}</a>)}</p>}
         <div className="ws-task-foot">
-          <TaskStatusControl key={`${task.id}-${task.status}`} task={task} busy={busy} onEdit={onEdit} />
+          <TaskStatusControl key={`${task.id}-${task.status}`} task={task} busy={busy} onEdit={onEdit} evidenceBase={`/api/workspaces/${workspaceId}/projects/${projectId}/tasks/${task.id}/evidence`} />
         </div>
         {task.activities?.length > 0 && <details className="task-history"><summary>Riwayat ({task.activities.length})</summary><ol>{task.activities.map(activity => <li key={activity.activityId}><time>{String(activity.occurredAt).slice(0, 10)}</time> · NIP {activity.actorNip} {describeTaskActivity(activity)}</li>)}</ol></details>}
       </li>;
@@ -881,7 +882,7 @@ export default function Workspace() {
 
         <div className={`ws-overview${selected ? '' : ' is-single'}`}>
         <div className="ws-main-col">
-        {routeProjectId && selected && <ProjectDetail key={`${selected.id}-${routeProjectId}`} workspaceId={selected.id} workspaceName={selected.name} team={projectTeam || []} nip={session?.nip} canManage={Boolean(session?.canCreateWorkspace)} onStatusChange={setProjectStatus} taskPanel={routeProjectId && selected ? <TaskPanel key={`${selected.id}-${routeProjectId}`} workspaceId={selected.id} role={selected.role} canCreate={Boolean(session?.canCreateWorkspace)} tasks={selected.role === 'owner' ? projectTasks : projectTasks.filter(task => task.picNip === session?.nip)} loading={taskLoading} busy={busy} onCreate={data => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks`, 'POST', data)} onEdit={(taskId, data) => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks/${taskId}`, 'PATCH', data)} onDelete={taskId => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks/${taskId}`, 'DELETE')} /> : null} project={currentProject} role={selected.role} tasks={projectTasks} loading={taskLoading} busy={busy} onCreate={data => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks`, 'POST', data)} onEdit={(taskId, data) => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks/${taskId}`, 'PATCH', data)} onDelete={taskId => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks/${taskId}`, 'DELETE')} />}
+        {routeProjectId && selected && <ProjectDetail key={`${selected.id}-${routeProjectId}`} workspaceId={selected.id} workspaceName={selected.name} team={projectTeam || []} nip={session?.nip} canManage={Boolean(session?.canCreateWorkspace)} onStatusChange={setProjectStatus} taskPanel={routeProjectId && selected ? <TaskPanel key={`${selected.id}-${routeProjectId}`} workspaceId={selected.id} projectId={routeProjectId} role={selected.role} canCreate={Boolean(session?.canCreateWorkspace)} tasks={selected.role === 'owner' ? projectTasks : projectTasks.filter(task => task.picNip === session?.nip)} loading={taskLoading} busy={busy} onCreate={data => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks`, 'POST', data)} onEdit={(taskId, data) => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks/${taskId}`, 'PATCH', data)} onDelete={taskId => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks/${taskId}`, 'DELETE')} /> : null} project={currentProject} role={selected.role} tasks={projectTasks} loading={taskLoading} busy={busy} onCreate={data => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks`, 'POST', data)} onEdit={(taskId, data) => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks/${taskId}`, 'PATCH', data)} onDelete={taskId => mutateTask(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks/${taskId}`, 'DELETE')} />}
         {!routeProjectId && selected && <section className="project-section" id="ws-section-projects" aria-labelledby="ws-projects-title"><div className="workspace-section-heading"><h2 id="ws-projects-title">Proyek tim</h2>{selected?.role === 'owner' && <button className="workspace-primary" type="button" onClick={() => setProjectOpen(true)}><Plus size={16} aria-hidden="true" />Tambah proyek</button>}</div>
           {loading ? <p aria-live="polite" className="ws-empty">Memuat proyek...</p> : !selected ? <p className="ws-empty"><Folder size={20} aria-hidden="true" />Pilih workspace untuk melihat proyek.</p> : projects.length ? <ul className="project-grid" aria-label="Daftar proyek">{projects.map((project, index) => <li key={project.id} className="project-card" style={{ '--i': index }}>
             <div className="project-card-top"><span className="project-card-icon" aria-hidden="true"><Folder size={20} /></span><span className={`project-status project-status-${project.status || 'planning'}`}><i aria-hidden="true" />{STATUS_LABELS[project.status] || 'Belum tersedia'}</span></div>
