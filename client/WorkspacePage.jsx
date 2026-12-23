@@ -42,10 +42,45 @@ function describeWorkspaceActivity(item) {
     case 'project_created': return `membuat ${project}`;
     case 'project_status_updated': return `mengubah status ${project} dari ${STATUS_LABELS[item.before?.status] || '-'} ke ${STATUS_LABELS[item.after?.status] || '-'}`;
     case 'project_member_added': return `menambahkan NIP ${item.after?.nip} ke ${project}`;
+    case 'workspace_renamed': return `mengubah nama workspace dari "${item.before?.name || '-'}" menjadi "${item.after?.name || '-'}"`;
     case 'member_added': return `menambahkan NIP ${item.after?.nip} ke workspace`;
     case 'member_removed': return `mengeluarkan NIP ${item.before?.nip} dari workspace`;
     default: return item.eventType;
   }
+}
+
+// Workspace name under the greeting. Owners from department 0700 get a pencil that turns it into an inline form.
+function WorkspaceName({ name, canEdit, busy, onSave }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState(name);
+  useEffect(() => { setValue(name); setEditing(false); }, [name]);
+  if (editing) {
+    return <form className="ws-name-form" onSubmit={async event => {
+      event.preventDefault();
+      const next = value.trim();
+      if (!next) return;
+      if (next === name) { setEditing(false); return; }
+      if (await onSave(next)) setEditing(false);
+    }}>
+      <input value={value} onChange={event => setValue(event.target.value)} maxLength={120} required autoFocus aria-label="Nama workspace" onKeyDown={event => { if (event.key === 'Escape') { setValue(name); setEditing(false); } }} />
+      <button className="workspace-primary" disabled={busy || !value.trim()}>Simpan</button>
+      <button type="button" className="workspace-secondary" disabled={busy} onClick={() => { setValue(name); setEditing(false); }}>Batal</button>
+    </form>;
+  }
+  return <p className="ws-name-row"><span>{name}</span>{canEdit && <button type="button" className="ws-name-edit-btn" aria-label="Ubah nama workspace" title="Ubah nama workspace" onClick={() => setEditing(true)}><Pencil size={15} aria-hidden="true" /></button>}</p>;
+}
+
+// Sidebar rename-in-place: Enter saves, Escape or clicking away cancels. Stays open when the save fails.
+function WorkspaceRenameInline({ name, busy, onSave, onCancel }) {
+  const [value, setValue] = useState(name);
+  return <form className="ws-side-rename" onSubmit={async event => {
+    event.preventDefault();
+    const next = value.trim();
+    if (!next || next === name) { onCancel(); return; }
+    if (await onSave(next)) onCancel();
+  }}>
+    <input value={value} onChange={event => setValue(event.target.value)} maxLength={120} required autoFocus disabled={busy} aria-label="Nama workspace" onFocus={event => event.target.select()} onBlur={() => { if (!busy) onCancel(); }} onKeyDown={event => { if (event.key === 'Escape') onCancel(); }} />
+  </form>;
 }
 
 function TaskStatusControl({ task, busy, onEdit }) {
@@ -534,6 +569,19 @@ export default function Workspace() {
   const [createOpen, setCreateOpen] = useState(false);
   const [projectOpen, setProjectOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  // Right-click menu on the sidebar workspace list ({ x, y, id }) and the workspace being renamed in place.
+  const [wsMenu, setWsMenu] = useState(null);
+  const [renamingId, setRenamingId] = useState(null);
+  useEffect(() => {
+    if (!wsMenu) return undefined;
+    const close = () => setWsMenu(null);
+    const onKeyDown = event => { if (event.key === 'Escape') close(); };
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => { document.removeEventListener('pointerdown', close); document.removeEventListener('keydown', onKeyDown); window.removeEventListener('resize', close); window.removeEventListener('scroll', close, true); };
+  }, [wsMenu]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [memberQuery, setMemberQuery] = useState('');
   const [memberCandidates, setMemberCandidates] = useState([]);
@@ -632,6 +680,17 @@ export default function Workspace() {
     request(`/api/workspaces/${selected.id}/projects/${routeProjectId}/tasks`).then(rows => { if (active) setProjectTasks(rows); }).catch(e => { if (active) setError(e.message); }).finally(() => { if (active) setTaskLoading(false); });
     return () => { active = false; };
   }, [selected, routeProjectId]);
+  async function renameWorkspace(name, id = selected?.id) {
+    setBusy(true); setError(''); setFeedback('');
+    try {
+      await request(`/api/workspaces/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) });
+      setSelected(current => current && String(current.id) === String(id) ? { ...current, name } : current);
+      setFeedback('Nama workspace diperbarui.');
+      await loadList();
+      return true;
+    } catch (e) { setError(e.message); return false; }
+    finally { setBusy(false); }
+  }
   async function setProjectStatus(status) {
     setBusy(true); setError(''); setFeedback('');
     try {
@@ -766,13 +825,21 @@ export default function Workspace() {
         <button type="button" onClick={() => { setDrawerOpen(false); setPickerOpen(false); navigate('/workspace', { state: { intent: 'ws-section-my-members' } }); }}><Users size={16} aria-hidden="true" /><span className="ws-nav-label">Tim</span>{myMembers && <span className="ws-nav-count">{new Set(myMembers.map(member => member.nip)).size}</span>}</button>
       </nav>
       {workspaces.length > 0 && <div className="ws-side-section ws-side-group"><div className="ws-side-head"><span>BMC WorkSpace</span></div><ul className="ws-side-list" aria-label="Daftar workspace">
-        {workspaces.map(workspace => <li key={workspace.id}>
-          <Link className={`ws-side-item${String(workspace.id) === selectedId ? ' is-active' : ''}`} to={`/workspace/${encodeURIComponent(workspace.id)}`} onClick={() => setDrawerOpen(false)} aria-current={String(workspace.id) === selectedId ? 'page' : undefined}>
-            <span className="ws-side-name">{workspace.name}</span>
-          </Link>
-        </li>)}
+        {workspaces.map(workspace => {
+          const canRename = workspace.role === 'owner' && Boolean(session?.canCreateWorkspace);
+          return <li key={workspace.id} onContextMenu={canRename ? event => { event.preventDefault(); setWsMenu({ x: event.clientX, y: event.clientY, id: workspace.id }); } : undefined}>
+            {renamingId === workspace.id
+              ? <WorkspaceRenameInline name={workspace.name} busy={busy} onSave={name => renameWorkspace(name, workspace.id)} onCancel={() => setRenamingId(null)} />
+              : <Link className={`ws-side-item${String(workspace.id) === selectedId ? ' is-active' : ''}`} to={`/workspace/${encodeURIComponent(workspace.id)}`} onClick={() => setDrawerOpen(false)} aria-current={String(workspace.id) === selectedId ? 'page' : undefined}>
+                <span className="ws-side-name">{workspace.name}</span>
+              </Link>}
+          </li>;
+        })}
       </ul></div>}
       {session.canCreateWorkspace && <button type="button" className="workspace-create-open" onClick={() => { setDrawerOpen(false); setCreateOpen(true); }}><Plus size={16} aria-hidden="true" />Buat workspace</button>}
+      {wsMenu && <div className="ws-context-menu" role="menu" aria-label="Opsi workspace" style={{ left: Math.min(wsMenu.x, window.innerWidth - 190), top: Math.min(wsMenu.y, window.innerHeight - 60) }} onPointerDown={event => event.stopPropagation()}>
+        <button type="button" role="menuitem" autoFocus onClick={() => { setRenamingId(wsMenu.id); setWsMenu(null); }}><Pencil size={15} aria-hidden="true" />Ubah nama</button>
+      </div>}
       <div className="ws-sidebar-foot"><ProfileMenu session={session} placement="sidebar" onLogout={logout} /></div>
       {myTasks && <section className="ws-side-summary" aria-labelledby="ws-side-summary-title">
         <div className="ws-side-head"><span id="ws-side-summary-title">Ringkasan task</span><span className="ws-side-count">{mineSummary.done} dari {mineSummary.total} selesai</span></div>
@@ -802,7 +869,7 @@ export default function Workspace() {
         {onProjectsPage && <ProjectsPage groups={myProjectGroups} loading={!myProjects} />}
         {onTasksPage && <TasksPage tasks={myTasks || []} projects={myProjects || []} loading={!myTasks || !myProjects} />}
         {!routeProjectId && <section className="workspace-welcome">
-          <div className="workspace-welcome-copy"><span className="welcome-icon" aria-hidden="true"><Sunrise size={30} /></span><div><h1>{greeting}</h1><p>{selected?.name || 'Pilih atau buat workspace untuk melihat proyek tim.'}</p></div></div>
+          <div className="workspace-welcome-copy"><span className="welcome-icon" aria-hidden="true"><Sunrise size={30} /></span><div><h1>{greeting}</h1>{selected ? <WorkspaceName name={selected.name} canEdit={selected.role === 'owner' && Boolean(session?.canCreateWorkspace)} busy={busy} onSave={renameWorkspace} /> : <p>Pilih atau buat workspace untuk melihat proyek tim.</p>}</div></div>
           <img className="workspace-illustration" src="/assets/workspace.png" alt="Ilustrasi perencanaan jadwal dan tugas" />
         </section>}
 

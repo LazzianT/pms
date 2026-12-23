@@ -17,6 +17,7 @@ function memoryStore() {
     async createWorkspace({ name, description, ownerNip }) { const w = { workspaceId: workspaces.length + 1, name, description }; workspaces.push(w); members.set(w.workspaceId, new Map([[ownerNip, 'owner']])); return w; },
     async getWorkspaceMembers({ workspaceId }) { return [...(members.get(workspaceId) || [])].map(([nip, role]) => ({ nip, role })); },
     async getWorkspace({ workspaceId, nip }) { const w = workspaces.find(x => x.workspaceId === workspaceId), role = members.get(workspaceId)?.get(nip); return w && role ? { ...w, role } : null; },
+    async updateWorkspaceName({ workspaceId, name }) { const w = workspaces.find(x => x.workspaceId === workspaceId); if (!w) return null; w.name = name; return { workspaceId, name }; },
     async addMember({ workspaceId, nip, role }) { if (members.get(workspaceId).has(nip)) { const e = Error(); e.number = 2627; throw e; } members.get(workspaceId).set(nip, role); return { nip, role }; },
     async removeMember({ workspaceId, nip }) { if (members.get(workspaceId).get(nip) === 'owner' && [...members.get(workspaceId).values()].filter(x => x === 'owner').length === 1) return false; return members.get(workspaceId).delete(nip); },
     async createProject({ workspaceId, name, description, ownerNip, memberNips = [], priority, planStartDate, planEndDate }) { if (projects.some(p => p.workspaceId === workspaceId && p.name === name)) { const e = Error(); e.number = 2627; throw e; } for (const memberNip of memberNips) { if (members.get(workspaceId).has(memberNip)) { const e = Error(); e.number = 2627; throw e; } members.get(workspaceId).set(memberNip, 'member'); } const p = { projectId: projects.length + 1, workspaceId, name, description, ownerNip, priority, planStartDate, planEndDate, status: 'planning' }; projects.push(p); return p; },
@@ -524,5 +525,29 @@ test('workspace activity is returned newest first with parsed before and after v
     assert.deepEqual(body[0].after, { status: 'done' });
     assert.equal(body[1].after, null);
     assert.equal((await fetch(`${url}/api/workspaces/1/activity`)).status, 401);
+  });
+});
+
+test('only the workspace owner from department 0700 may rename a workspace', async () => {
+  const store = memoryStore();
+  const depart = { '0700': '0700', '0800': '0800', '2002': '0300' };
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: depart[nip] || nip }) });
+  await withServer(app, async url => {
+    const patch = (nip, body) => fetch(`${url}/api/workspaces/1`, { method: 'PATCH', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const created = await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('0700'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Lama' }) });
+    assert.equal(created.status, 201);
+    store.members.get(1).set('2002', 'member');
+    store.members.get(1).set('0800', 'owner');
+    assert.equal((await patch('2002', { name: 'Baru' })).status, 403, 'plain member');
+    assert.equal((await patch('0800', { name: 'Baru' })).status, 403, 'owner outside 0700');
+    assert.equal((await patch('0700', { name: '   ' })).status, 400, 'blank name');
+    assert.equal((await patch('0700', { name: 'x'.repeat(121) })).status, 400, 'too long');
+    const ok = await patch('0700', { name: '  Baru  ' });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), { id: 1, name: 'Baru' });
+    assert.equal(store.workspaces[0].name, 'Baru');
+    const outsider = await fetch(`${url}/api/workspaces/1`, { method: 'PATCH', headers: { cookie: signedCookie('9999'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Hack' }) });
+    assert.ok([403, 404].includes(outsider.status), 'non-member');
+    assert.equal(store.workspaces[0].name, 'Baru');
   });
 });

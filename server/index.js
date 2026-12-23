@@ -179,6 +179,19 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
     const id = workspaceId(req.params.workspaceId); if (!id) return res.status(404).json({ error: 'Not found.' });
     return handle(res, async () => { const db = await getStore(); const w = await workspace(req, res, db, nip, id); if (w) res.json(await workspaceShape(db, w)); });
   });
+  // Rename a workspace: owner of the workspace in department 0700 only (same rule as managing members).
+  app.patch('/api/workspaces/:workspaceId', (req, res) => {
+    const nip = authenticated(req, res); if (!nip) return;
+    const id = workspaceId(req.params.workspaceId); if (!id) return res.status(404).json({ error: 'Not found.' });
+    const name = req.body?.name;
+    if (!validName(name)) return res.status(400).json({ error: BAD_REQUEST });
+    return handle(res, async () => {
+      const db = await getStore(), w = await workspace(req, res, db, nip, id); if (!w) return;
+      if (w.role !== 'owner' || !canCreateWorkspace(await getEmployee(nip))) return res.status(403).json({ error: 'Forbidden.' });
+      const updated = await db.updateWorkspaceName({ workspaceId: id, name: name.trim(), actorNip: nip });
+      return updated ? res.json({ id: updated.workspaceId, name: updated.name }) : res.status(404).json({ error: 'Not found.' });
+    });
+  });
   app.post('/api/workspaces/:workspaceId/members/:nip', (req, res) => {
     const actor = authenticated(req, res); if (!actor) return;
     const id = workspaceId(req.params.workspaceId), memberNip = req.body?.nip;

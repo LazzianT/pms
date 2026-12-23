@@ -201,6 +201,24 @@ function createPmsStore({ pool, sql }) {
         throw error;
       }
     },
+    async updateWorkspaceName({ workspaceId, name, actorNip }) {
+      const tx = pool.transaction();
+      await tx.begin();
+      try {
+        const [before] = await query(tx, 'SELECT workspace_id AS workspaceId, name FROM dbo.pms_workspace WITH (UPDLOCK, HOLDLOCK) WHERE workspace_id = @workspaceId AND archived_at IS NULL', [['workspaceId', workspaceIdType, workspaceId]]);
+        if (!before) { await tx.rollback(); return null; }
+        const previous = String(before.name).trim();
+        if (previous !== name) {
+          await query(tx, 'UPDATE dbo.pms_workspace SET name = @name WHERE workspace_id = @workspaceId AND archived_at IS NULL', [['workspaceId', workspaceIdType, workspaceId], ['name', nameType, name]]);
+          await logWorkspaceEvent(tx, { workspaceId, actorNip, eventType: 'workspace_renamed', before: { name: previous }, after: { name } });
+        }
+        await tx.commit();
+        return { workspaceId, name };
+      } catch (error) {
+        try { await tx.rollback(); } catch {}
+        throw error;
+      }
+    },
     async updateProjectStatus({ workspaceId, projectId, status, actorNip }) {
       const tx = pool.transaction();
       await tx.begin();
