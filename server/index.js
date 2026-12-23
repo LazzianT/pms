@@ -39,6 +39,8 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
   }
   // Only department 0700 may create workspaces and tasks; every other employee is a regular user.
   const canCreateWorkspace = employee => employee?.DepartID?.trim() === '0700';
+  // Department 0700 also sees and manages every workspace, member or not. If the HRIS lookup fails, fall back to ordinary access.
+  const isPrivileged = async nip => canCreateWorkspace(await getEmployee(nip).catch(() => null));
   async function getStore() { if (!store) store = createPmsStore({ pool: await getPool(), sql }); return store; }
   const sessionNip = req => {
     const token = (req.headers.cookie || '').split('; ').find(part => part.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1);
@@ -63,7 +65,7 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
   const PRIORITIES = ['high', 'medium', 'low'];
   const PROJECT_STATUSES = ['planning', 'active', 'done'];
   const validPriority = value => value === undefined || PRIORITIES.includes(value);
-  const taskShape = task => ({ id: task.taskId ?? task.id, title: task.title, description: task.description ?? '', status: taskStatusOf(task.status), priority: task.priority ?? 'medium', planStartDate: task.planStartDate, planEndDate: task.planEndDate, actualEndDate: task.actualEndDate ?? null, activities: task.activities ?? [], picNip: task.picNip ?? null, picName: task.picName ?? null, picDepartment: task.picDepartment ?? null });
+  const taskShape = task => ({ id: task.taskId ?? task.id, title: task.title, description: task.description ?? '', status: taskStatusOf(task.status), priority: task.priority ?? 'medium', planStartDate: task.planStartDate, planEndDate: task.planEndDate, actualStartDate: task.actualStartDate ?? null, actualEndDate: task.actualEndDate ?? null, actualStartReason: task.actualStartReason ?? null, actualEndReason: task.actualEndReason ?? null, activities: task.activities ?? [], picNip: task.picNip ?? null, picName: task.picName ?? null, picDepartment: task.picDepartment ?? null });
   const validDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
   const workspaceId = value => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
   const projectShape = p => ({ id: p.projectId ?? p.id, workspaceId: p.workspaceId, name: p.name, description: p.description, ownerNip: p.ownerNip, status: p.status });
@@ -72,9 +74,11 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
     return { id: w.workspaceId ?? w.id, name: w.name, description: w.description ?? '', role: w.role, members: members.map(({ nip, name, role }) => ({ nip, name, role })), projects: projects.map(projectShape) };
   }
   async function workspace(req, res, db, nip, id) {
-    const w = await db.getWorkspace({ workspaceId: id, nip });
+    const privileged = await isPrivileged(nip);
+    const w = await db.getWorkspace({ workspaceId: id, nip, all: privileged });
     if (!w) { res.status(404).json({ error: 'Not found.' }); return null; }
-    return w;
+    // Department 0700 acts as owner of any workspace, so every owner-only action is open to them.
+    return privileged ? { ...w, role: 'owner', privileged: true } : w;
   }
   async function handle(res, fn, getStage) {
     try { await fn(); } catch (error) {
@@ -112,7 +116,7 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
       const db = await getStore();
       const now = new Date();
       const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      const data = await db.getDashboard({ nip, today });
+      const data = await db.getDashboard({ nip, today, all: await isPrivileged(nip) });
       res.json({
         workspaces: data.workspaces.map(w => ({ id: w.id, name: w.name, role: w.role, projectCount: Number(w.projectCount) || 0, memberCount: Number(w.memberCount) || 0, taskCount: Number(w.taskCount) || 0, doneCount: Number(w.doneCount) || 0, lateCount: Number(w.lateCount) || 0 })),
         upcoming: data.upcoming.map(t => { const dueDate = dayOf(t.dueDate); return { id: t.id, title: t.title, dueDate, status: taskStatusOf(t.status), projectId: t.projectId, projectName: t.projectName, workspaceId: t.workspaceId, workspaceName: t.workspaceName, late: dueDate < today }; }),
@@ -124,7 +128,7 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
     const nip = authenticated(req, res); if (!nip) return;
     return handle(res, async () => {
       const db = await getStore();
-      const rows = await db.listMyMembers({ nip });
+      const rows = await db.listMyMembers({ nip, all: await isPrivileged(nip) });
       res.json(rows.map(m => ({ workspaceId: m.workspaceId, workspaceName: m.workspaceName, nip: m.nip, name: m.name ? String(m.name).trim() : null, role: m.role === 'owner' ? 'owner' : 'member' })));
     });
   });
@@ -134,9 +138,9 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
       const db = await getStore();
       const now = new Date();
       const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      // Department 0700 sees every task in their workspaces; everyone else only sees the tasks they are PIC of.
-      const employee = await getEmployee(nip).catch(() => null);
-      const rows = await db.listMyTasks({ nip, all: employee?.DepartID?.trim() === '0700' });
+      // Department 0700 sees every task in every workspace; everyone else only sees the tasks they are PIC of.
+      const privileged = await isPrivileged(nip);
+      const rows = await db.listMyTasks({ nip, all: privileged, everywhere: privileged });
       res.json(rows.map(t => {
         const dueDate = dayOf(t.dueDate);
         const done = t.status === 'completed';
@@ -148,13 +152,13 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
     const nip = authenticated(req, res); if (!nip) return;
     return handle(res, async () => {
       const db = await getStore();
-      const rows = await db.listMyProjects({ nip });
+      const rows = await db.listMyProjects({ nip, all: await isPrivileged(nip) });
       res.json(rows.map(p => ({ id: p.id, name: p.name, status: p.status, priority: p.priority ?? 'medium', planStartDate: p.planStartDate ? dayOf(p.planStartDate) : null, planEndDate: p.planEndDate ? dayOf(p.planEndDate) : null, taskCount: Number(p.taskCount) || 0, doneCount: Number(p.doneCount) || 0, workspaceId: p.workspaceId, workspaceName: p.workspaceName })));
     });
   });
   app.get('/api/workspaces', (req, res) => {
     const nip = authenticated(req, res); if (!nip) return;
-    return handle(res, async () => { const db = await getStore(); const items = await db.listWorkspaces(nip); res.json(await Promise.all(items.map(w => workspaceShape(db, w)))); });
+    return handle(res, async () => { const db = await getStore(); const items = await db.listWorkspaces(nip, { all: await isPrivileged(nip) }); res.json(await Promise.all(items.map(w => workspaceShape(db, w)))); });
   });
   app.post('/api/workspaces', (req, res) => {
     const nip = authenticated(req, res); if (!nip) return;
@@ -290,17 +294,36 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
         const task = (picOf(picNip) && !(await getEmployee(picNip))) ? null : await db.updateProjectTask({ workspaceId: id, projectId, taskId, title: title.trim(), description: description ?? '', planStartDate, planEndDate, picNip: picOf(picNip), keepPic: !('picNip' in body), priority: priority ?? null, actorNip: nip });
         return task ? res.json(taskShape(task)) : res.status(404).json({ error: 'Not found.' });
       }
-      // Other members can only change the status of a task they are PIC of.
-      if (w.role !== 'owner') {
-        const projectTasks = await db.listProjectTasks({ workspaceId: id, projectId });
-        const own = (projectTasks || []).find(item => Number(item.taskId) === taskId);
-        if (!own || own.picNip !== nip) return res.status(403).json({ error: 'Forbidden.' });
-      }
       const status = body.status;
+      const actualStartDate = body.actualStartDate ?? null;
       const actualEndDate = body.actualEndDate ?? null;
-      // Only a finished task carries a completion date.
-      if (!['done', 'in_progress', 'planning'].includes(status) || (status === 'done' && !validDate(actualEndDate)) || (status !== 'done' && actualEndDate !== null)) return res.status(400).json({ error: BAD_REQUEST });
-      const task = await db.updateTaskCompletion({ workspaceId: id, projectId, taskId, actorNip: nip, status, actualEndDate });
+      // Only a finished task carries its actual dates, and finishing requires both (start not after end).
+      const finishing = status === 'done';
+      // A reason is free text (max 500 characters); blank counts as missing.
+      const reasonOf = value => (value === undefined || value === null ? null : typeof value === 'string' && value.trim().length <= 500 ? value.trim() || null : false);
+      const startReason = reasonOf(body.actualStartReason), endReason = reasonOf(body.actualEndReason);
+      if (!['done', 'in_progress', 'planning'].includes(status)
+        || (finishing && (!validDate(actualStartDate) || !validDate(actualEndDate) || actualEndDate < actualStartDate))
+        || (!finishing && (actualStartDate !== null || actualEndDate !== null || startReason || endReason))
+        || startReason === false || endReason === false) return res.status(400).json({ error: BAD_REQUEST });
+      // Other members can only change the status of a task they are PIC of; finishing also needs the plan dates to judge deviations.
+      let target = null;
+      if (w.role !== 'owner' || finishing) {
+        const projectTasks = await db.listProjectTasks({ workspaceId: id, projectId });
+        target = (projectTasks || []).find(item => Number(item.taskId) === taskId) || null;
+      }
+      if (w.role !== 'owner' && (!target || target.picNip !== nip)) return res.status(403).json({ error: 'Forbidden.' });
+      let storedStartReason = null, storedEndReason = null;
+      if (finishing && target) {
+        const day = value => (value instanceof Date ? value.toISOString() : String(value)).slice(0, 10);
+        const early = actualStartDate < day(target.planStartDate), late = actualEndDate > day(target.planEndDate);
+        if (early && !startReason) return res.status(400).json({ error: 'Alasan wajib diisi karena task dimulai sebelum rencana.' });
+        if (late && !endReason) return res.status(400).json({ error: 'Alasan wajib diisi karena task selesai melewati rencana.' });
+        // Reasons are kept only for the deviation they explain.
+        storedStartReason = early ? startReason : null;
+        storedEndReason = late ? endReason : null;
+      }
+      const task = await db.updateTaskCompletion({ workspaceId: id, projectId, taskId, actorNip: nip, status, actualStartDate, actualEndDate, actualStartReason: storedStartReason, actualEndReason: storedEndReason });
       return task ? res.json(taskShape(task)) : res.status(404).json({ error: 'Not found.' });
     });
   });
@@ -338,7 +361,7 @@ function createApp({ secret = process.env.SESSION_SECRET, queryEmployee, pmsStor
     const nip = authenticated(req, res); if (!nip) return;
     const id = workspaceId(req.params.workspaceId); if (!id) return res.status(404).json({ error: 'Not found.' });
     const { name, description, priority, planStartDate, planEndDate, memberNips = [] } = req.body || {}; if (!validName(name) || !validDescription(description) || !['low', 'medium', 'high'].includes(priority) || !validDate(planStartDate) || !validDate(planEndDate) || planEndDate < planStartDate || !Array.isArray(memberNips) || memberNips.length > 100 || memberNips.some(memberNip => !validNip(memberNip))) return res.status(400).json({ error: BAD_REQUEST });
-    return handle(res, async () => { const db = await getStore(), w = await workspace(req, res, db, nip, id); if (!w) return; if (w.role !== 'owner') return res.status(403).json({ error: 'Forbidden.' }); for (const memberNip of memberNips) if (!await getEmployee(memberNip)) return res.status(404).json({ error: 'Not found.' }); const project = await db.createProject({ workspaceId: id, name: name.trim(), description: description ?? '', ownerNip: nip, memberNips: memberNips.filter(memberNip => memberNip !== nip), priority, planStartDate, planEndDate }); res.status(201).json(projectShape(project)); });
+    return handle(res, async () => { const db = await getStore(), w = await workspace(req, res, db, nip, id); if (!w) return; if (w.role !== 'owner') return res.status(403).json({ error: 'Forbidden.' }); for (const memberNip of memberNips) if (!await getEmployee(memberNip)) return res.status(404).json({ error: 'Not found.' }); const project = await db.createProject({ workspaceId: id, name: name.trim(), description: description ?? '', ownerNip: nip, memberNips: memberNips.filter(memberNip => memberNip !== nip), priority, planStartDate, planEndDate, allowNonMember: Boolean(w.privileged) }); res.status(201).json(projectShape(project)); });
   });
 
   app.use((err, _req, res, _next) => res.status(err?.type === 'entity.too.large' ? 413 : 400).json({ error: 'Permintaan tidak valid.' }));

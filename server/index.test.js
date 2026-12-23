@@ -13,10 +13,10 @@ function memoryStore() {
   const activities = [];
   return {
     workspaces, projects, members, tasks, activities,
-    async listWorkspaces(nip) { return workspaces.filter(w => members.get(w.workspaceId)?.has(nip)).map(w => ({ ...w, role: members.get(w.workspaceId).get(nip) })); },
+    async listWorkspaces(nip, { all = false } = {}) { if (all) return workspaces.map(w => ({ ...w, role: 'owner' })); return workspaces.filter(w => members.get(w.workspaceId)?.has(nip)).map(w => ({ ...w, role: members.get(w.workspaceId).get(nip) })); },
     async createWorkspace({ name, description, ownerNip }) { const w = { workspaceId: workspaces.length + 1, name, description }; workspaces.push(w); members.set(w.workspaceId, new Map([[ownerNip, 'owner']])); return w; },
     async getWorkspaceMembers({ workspaceId }) { return [...(members.get(workspaceId) || [])].map(([nip, role]) => ({ nip, role })); },
-    async getWorkspace({ workspaceId, nip }) { const w = workspaces.find(x => x.workspaceId === workspaceId), role = members.get(workspaceId)?.get(nip); return w && role ? { ...w, role } : null; },
+    async getWorkspace({ workspaceId, nip, all = false }) { const w = workspaces.find(x => x.workspaceId === workspaceId), role = members.get(workspaceId)?.get(nip); if (all) return w ? { ...w, role: 'owner' } : null; return w && role ? { ...w, role } : null; },
     async updateWorkspaceName({ workspaceId, name }) { const w = workspaces.find(x => x.workspaceId === workspaceId); if (!w) return null; w.name = name; return { workspaceId, name }; },
     async addMember({ workspaceId, nip, role }) { if (members.get(workspaceId).has(nip)) { const e = Error(); e.number = 2627; throw e; } members.get(workspaceId).set(nip, role); return { nip, role }; },
     async removeMember({ workspaceId, nip }) { if (members.get(workspaceId).get(nip) === 'owner' && [...members.get(workspaceId).values()].filter(x => x === 'owner').length === 1) return false; return members.get(workspaceId).delete(nip); },
@@ -26,7 +26,7 @@ function memoryStore() {
     async createProjectTask({ workspaceId, projectId, title, description, planStartDate, planEndDate, picNip = null }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return null; const task = { taskId: tasks.length + 1, projectId, title, description, status: 'planning', planStartDate, planEndDate, actualEndDate: null, picNip }; tasks.push(task); return task; },
     async updateProjectTask({ workspaceId, projectId, taskId, ...values }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return null; const task = tasks.find(t => t.taskId === taskId && t.projectId === projectId); if (!task) return null; Object.assign(task, values); return task; },
     async deleteProjectTask({ workspaceId, projectId, taskId }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return false; const index = tasks.findIndex(t => t.taskId === taskId && t.projectId === projectId); if (index < 0) return false; tasks.splice(index, 1); return true; },
-    async updateTaskCompletion({ workspaceId, projectId, taskId, actorNip, status, actualEndDate }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return null; const task = tasks.find(t => t.taskId === taskId && t.projectId === projectId); if (!task) return null; const before = { status: task.status, actualEndDate: task.actualEndDate }; if (before.status !== status || before.actualEndDate !== actualEndDate) activities.push({ taskId, actorNip, eventType: 'completion_updated', beforeJson: JSON.stringify(before), afterJson: JSON.stringify({ status, actualEndDate }) }); Object.assign(task, { status, actualEndDate }); return task; }
+    async updateTaskCompletion({ workspaceId, projectId, taskId, actorNip, status, actualStartDate = null, actualEndDate, actualStartReason = null, actualEndReason = null }) { if (!projects.some(p => p.workspaceId === workspaceId && p.projectId === projectId)) return null; const task = tasks.find(t => t.taskId === taskId && t.projectId === projectId); if (!task) return null; const before = { status: task.status, actualStartDate: task.actualStartDate ?? null, actualEndDate: task.actualEndDate }; if (before.status !== status || before.actualStartDate !== actualStartDate || before.actualEndDate !== actualEndDate) activities.push({ taskId, actorNip, eventType: 'completion_updated', beforeJson: JSON.stringify(before), afterJson: JSON.stringify({ status, actualStartDate, actualEndDate }) }); Object.assign(task, { status, actualStartDate, actualEndDate, actualStartReason, actualEndReason }); return task; }
   };
 }
 
@@ -136,7 +136,7 @@ test('serves the SPA entry point for direct workspace navigation in production',
 
 test('creates workspace with owner membership and scopes listing to signed session', async () => {
   const store = memoryStore();
-  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: nip === 'other' ? '0200' : '0700' }) });
   await withServer(app, async url => {
     const response = await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('00123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: '  Team  ', description: 'D', ownerNip: '999' }) });
     assert.equal(response.status, 201);
@@ -182,7 +182,7 @@ test('requires member listing method instead of returning a fabricated incomplet
 
 test('member can read workspace and projects but cannot mutate membership or projects', async () => {
   const store = memoryStore();
-  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: nip === '456' ? '0200' : '0700' }) });
   await withServer(app, async url => {
     await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
     store.members.get(1).set('456', 'member');
@@ -219,7 +219,7 @@ test('project member candidate search requires owner and a two-character query',
   const store = memoryStore();
   let searches = 0;
   store.searchProjectMemberCandidates = async ({ workspaceId, projectId, term, limit }) => { searches++; return [{ nip: '456', name: `${term} Example` }]; };
-  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, Name: 'Employee', DepartID: '0700' }) });
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, Name: 'Employee', DepartID: nip === '789' ? '0200' : '0700' }) });
   await withServer(app, async url => {
     assert.equal((await fetch(`${url}/api/workspaces/1/projects/1/member-candidates?q=An`)).status, 401);
     await fetch(`${url}/api/workspaces`, { method: 'POST', headers: { cookie: signedCookie('123'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Team' }) });
@@ -277,7 +277,7 @@ test('creates a project and adds selected workspace members through one request'
 
 test('project task API scopes reads and enforces owner task management and member completion updates', async () => {
   const store = memoryStore();
-  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: ['456', '789'].includes(nip) ? '0200' : '0700' }) });
   await withServer(app, async url => {
     const post = (path, nip, value) => fetch(`${url}${path}`, { method: 'POST', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(value) });
     await post('/api/workspaces', '123', { name: 'Team' });
@@ -295,9 +295,14 @@ test('project task API scopes reads and enforces owner task management and membe
     const patch = (nip, value) => fetch(`${url}${base}/${taskId}`, { method: 'PATCH', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(value) });
     assert.equal((await patch('456', { title: 'Changed', planStartDate: '2026-12-02', planEndDate: '2026-12-10' })).status, 403);
     assert.equal((await patch('456', { status: 'done' })).status, 400);
-    assert.equal((await patch('456', { status: 'done', actualEndDate: '2026-12-05' })).status, 200);
+    assert.equal((await patch('456', { status: 'done', actualEndDate: '2026-12-05' })).status, 400, 'finishing needs the actual start date too');
+    assert.equal((await patch('456', { status: 'done', actualStartDate: '2026-12-06', actualEndDate: '2026-12-05' })).status, 400, 'start after end');
+    assert.equal((await patch('456', { status: 'planning', actualStartDate: '2026-12-01' })).status, 400, 'only a finished task carries dates');
+    const finished = await patch('456', { status: 'done', actualStartDate: '2026-12-03', actualEndDate: '2026-12-05' });
+    assert.equal(finished.status, 200);
+    assert.equal((await finished.json()).actualStartDate, '2026-12-03');
     assert.equal(store.activities.length, 1);
-    assert.equal((await patch('456', { status: 'planning', actualEndDate: null })).status, 200);
+    assert.equal((await patch('456', { status: 'planning', actualStartDate: null, actualEndDate: null })).status, 200);
     assert.equal(store.activities.length, 2);
     assert.equal((await fetch(`${url}${base}/${taskId}`, { method: 'DELETE', headers: { cookie: signedCookie('456') } })).status, 403);
     assert.equal((await fetch(`${url}${base}/${taskId}`, { method: 'DELETE', headers: { cookie: signedCookie('123') } })).status, 200);
@@ -389,7 +394,7 @@ test('my-projects lists only projects the signed-in employee is a member of', as
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/my-projects`, { headers: { cookie: signedCookie('123') } });
     assert.equal(response.status, 200);
-    assert.deepEqual(seen[0], { nip: '123' });
+    assert.deepEqual(seen[0], { nip: '123', all: false });
     const body = await response.json();
     assert.deepEqual(body, [{ id: 3, name: 'Web', status: 'active', priority: 'high', planStartDate: '2026-12-01', planEndDate: '2026-12-31', taskCount: 4, doneCount: 1, workspaceId: 1, workspaceName: 'Tim' }]);
     const anonymous = await fetch(`http://127.0.0.1:${port}/api/my-projects`);
@@ -411,7 +416,7 @@ test('my-tasks maps status, lateness and PIC for the signed-in employee only', a
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/my-tasks`, { headers: { cookie: signedCookie('123') } });
     assert.equal(response.status, 200);
-    assert.deepEqual(seen[0], { nip: '123', all: false });
+    assert.deepEqual(seen[0], { nip: '123', all: false, everywhere: false });
     const body = await response.json();
     assert.equal(body[0].late, true);
     assert.equal(body[0].isPic, true);
@@ -438,7 +443,7 @@ test('my-members returns members of the signed-in employee workspaces with roles
   try {
     const response = await fetch(`http://127.0.0.1:${port}/api/my-members`, { headers: { cookie: signedCookie('123') } });
     assert.equal(response.status, 200);
-    assert.deepEqual(seen[0], { nip: '123' });
+    assert.deepEqual(seen[0], { nip: '123', all: false });
     const body = await response.json();
     assert.deepEqual(body[0], { workspaceId: 1, workspaceName: 'Tim', nip: '123', name: 'Dewi', role: 'owner' });
     assert.equal(body[1].role, 'member');
@@ -549,5 +554,96 @@ test('only the workspace owner from department 0700 may rename a workspace', asy
     const outsider = await fetch(`${url}/api/workspaces/1`, { method: 'PATCH', headers: { cookie: signedCookie('9999'), 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Hack' }) });
     assert.ok([403, 404].includes(outsider.status), 'non-member');
     assert.equal(store.workspaces[0].name, 'Baru');
+  });
+});
+
+test('finishing a task early or late needs a reason, and reasons are kept only for the deviation they explain', async () => {
+  const store = memoryStore();
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: '0700' }) });
+  await withServer(app, async url => {
+    const post = (path, nip, value) => fetch(`${url}${path}`, { method: 'POST', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(value) });
+    await post('/api/workspaces', '123', { name: 'Team' });
+    await post('/api/workspaces/1/members/456', '123', { nip: '456' });
+    await post('/api/workspaces/1/projects', '123', { name: 'Project', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31' });
+    const base = '/api/workspaces/1/projects/1/tasks';
+    const created = await post(base, '123', { title: 'Review', description: '', planStartDate: '2026-12-02', planEndDate: '2026-12-10', picNip: '456' });
+    const taskId = (await created.json()).id;
+    const patch = (nip, value) => fetch(`${url}${base}/${taskId}`, { method: 'PATCH', headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: JSON.stringify(value) });
+    const done = (extra) => ({ status: 'done', actualStartDate: '2026-12-03', actualEndDate: '2026-12-05', ...extra });
+
+    // Inside the plan: no reason needed, and a stray reason is dropped.
+    const inside = await patch('456', done({ actualStartReason: 'tidak relevan', actualEndReason: 'tidak relevan' }));
+    assert.equal(inside.status, 200);
+    const insideBody = await inside.json();
+    assert.equal(insideBody.actualStartReason, null);
+    assert.equal(insideBody.actualEndReason, null);
+
+    // Started before the plan start (2026-12-02).
+    const early = await patch('456', done({ actualStartDate: '2026-12-01' }));
+    assert.equal(early.status, 400);
+    assert.match((await early.json()).error, /sebelum rencana/);
+    assert.equal((await patch('456', done({ actualStartDate: '2026-12-01', actualStartReason: '   ' }))).status, 400, 'blank reason');
+    assert.equal((await patch('456', done({ actualStartDate: '2026-12-01', actualStartReason: 'x'.repeat(501) }))).status, 400, 'too long');
+    const earlyOk = await patch('456', done({ actualStartDate: '2026-12-01', actualStartReason: '  Bahan sudah siap  ' }));
+    assert.equal(earlyOk.status, 200);
+    assert.deepEqual([(await earlyOk.json()).actualStartReason], ['Bahan sudah siap']);
+
+    // Finished after the plan end (2026-12-10).
+    const late = await patch('456', done({ actualEndDate: '2026-12-12' }));
+    assert.equal(late.status, 400);
+    assert.match((await late.json()).error, /melewati rencana/);
+    const lateOk = await patch('456', done({ actualEndDate: '2026-12-12', actualEndReason: 'Menunggu data dari vendor' }));
+    assert.equal(lateOk.status, 200);
+    const lateBody = await lateOk.json();
+    assert.equal(lateBody.actualEndReason, 'Menunggu data dari vendor');
+    assert.equal(lateBody.actualStartReason, null, 'start was on time, so its reason is cleared');
+
+    // Both deviations at once need both reasons.
+    assert.equal((await patch('456', done({ actualStartDate: '2026-12-01', actualEndDate: '2026-12-12', actualStartReason: 'a' }))).status, 400);
+    assert.equal((await patch('456', done({ actualStartDate: '2026-12-01', actualEndDate: '2026-12-12', actualStartReason: 'a', actualEndReason: 'b' }))).status, 200);
+
+    // Reopening clears everything, and a reason without a finished task is rejected.
+    assert.equal((await patch('456', { status: 'planning', actualEndReason: 'x' })).status, 400);
+    const reopened = await patch('456', { status: 'planning', actualStartDate: null, actualEndDate: null });
+    assert.equal(reopened.status, 200);
+    const reopenedBody = await reopened.json();
+    assert.deepEqual([reopenedBody.actualStartReason, reopenedBody.actualEndReason], [null, null]);
+  });
+});
+
+test('department 0700 sees and manages every workspace without being a member; other departments need membership', async () => {
+  const store = memoryStore();
+  const depart = { '1111': '0700', '2222': '0700', '3333': '0200', '4444': '0200' };
+  const app = createApp({ secret: SECRET, pmsStore: store, queryEmployee: async nip => ({ NIP: nip, DepartID: depart[nip] || '0200' }) });
+  await withServer(app, async url => {
+    const call = (method, path, nip, body) => fetch(`${url}${path}`, { method, headers: { cookie: signedCookie(nip), 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    // 1111 (0700) creates a workspace and a project; 3333 (0200) is made a member.
+    assert.equal((await call('POST', '/api/workspaces', '1111', { name: 'Tim A' })).status, 201);
+    assert.equal((await call('POST', '/api/workspaces/1/projects', '1111', { name: 'Proyek A', priority: 'medium', planStartDate: '2026-12-01', planEndDate: '2026-12-31' })).status, 201);
+    store.members.get(1).set('3333', 'member');
+
+    // 2222 (0700) is not a member but sees the workspace in the list and can open it as owner.
+    const list = await (await call('GET', '/api/workspaces', '2222')).json();
+    assert.deepEqual(list.map(w => [w.id, w.role]), [[1, 'owner']]);
+    const opened = await call('GET', '/api/workspaces/1', '2222');
+    assert.equal(opened.status, 200);
+    assert.equal((await opened.json()).role, 'owner');
+
+    // ...and manage it: rename, add a member, create a project and a task.
+    assert.equal((await call('PATCH', '/api/workspaces/1', '2222', { name: 'Tim A baru' })).status, 200);
+    assert.equal((await call('POST', '/api/workspaces/1/members/4444', '2222', { nip: '4444' })).status, 201);
+    assert.equal((await call('POST', '/api/workspaces/1/projects', '2222', { name: 'Proyek B', priority: 'low', planStartDate: '2026-12-01', planEndDate: '2026-12-31' })).status, 201);
+    assert.equal((await call('POST', '/api/workspaces/1/projects/1/tasks', '2222', { title: 'Tugas', description: '', planStartDate: '2026-12-02', planEndDate: '2026-12-10', picNip: '3333' })).status, 201);
+
+    // A department 0200 employee outside the workspace sees nothing and is refused everywhere.
+    assert.deepEqual(await (await call('GET', '/api/workspaces', '9999')).json(), []);
+    assert.equal((await call('GET', '/api/workspaces/1', '9999')).status, 404);
+    assert.equal((await call('PATCH', '/api/workspaces/1', '9999', { name: 'x' })).status, 404);
+    assert.equal((await call('POST', '/api/workspaces/1/projects', '9999', { name: 'x', priority: 'low', planStartDate: '2026-12-01', planEndDate: '2026-12-31' })).status, 404);
+
+    // A 0200 member keeps ordinary access: sees the workspace but cannot rename or manage it.
+    assert.equal((await call('GET', '/api/workspaces/1', '3333')).status, 200);
+    assert.equal((await call('PATCH', '/api/workspaces/1', '3333', { name: 'x' })).status, 403);
+    assert.equal((await call('POST', '/api/workspaces/1/members/5555', '3333', { nip: '5555' })).status, 403);
   });
 });

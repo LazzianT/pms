@@ -42,26 +42,30 @@ function createPmsStore({ pool, sql }) {
   const logTaskEvent = (executor, { taskId, actorNip, eventType, before = null, after = null }) => query(executor, 'INSERT INTO dbo.pms_task_activity (task_id, actor_nip, event_type, before_json, after_json, occurred_at) VALUES (@taskId, @actorNip, @eventType, @beforeJson, @afterJson, SYSUTCDATETIME())', [['taskId', workspaceIdType, taskId], ['actorNip', nipType, actorNip], ['eventType', sql.NVarChar(40), eventType], ['beforeJson', textType, before === null ? null : JSON.stringify(before)], ['afterJson', textType, after === null ? null : JSON.stringify(after)]]);
 
   return {
-    async listWorkspaces(nip) {
+    // all = true (department 0700): every active workspace, whether or not the employee is a member. Such users act as owners.
+    async listWorkspaces(nip, { all = false } = {}) {
+      if (all) return query(pool, "SELECT w.workspace_id AS workspaceId, w.name, w.description, w.visibility, w.created_at AS createdAt, N'owner' AS role FROM dbo.pms_workspace w WHERE w.archived_at IS NULL ORDER BY w.workspace_id");
       return query(pool, `SELECT w.workspace_id AS workspaceId, w.name, w.description, w.visibility, w.created_at AS createdAt, m.role FROM dbo.pms_workspace w JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id WHERE m.employee_nip = @employeeNip AND ${activeMembership} AND w.archived_at IS NULL ORDER BY w.workspace_id`, [['employeeNip', nipType, nip]]);
     },
-    async getDashboard({ nip, today }) {
+    async getDashboard({ nip, today, all = false }) {
       const params = [['employeeNip', nipType, nip], ['today', sql.Date, today]];
       const taskScope = 'FROM dbo.pms_task t JOIN dbo.pms_project p ON p.project_id = t.project_id WHERE p.workspace_id = w.workspace_id AND p.archived_at IS NULL AND t.archived_at IS NULL';
-      const workspaces = await query(pool, `SELECT w.workspace_id AS id, w.name, m.role,
+      // all = true (department 0700): every workspace counts, not only those the employee belongs to.
+      const memberJoin = all ? '' : 'JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id AND m.employee_nip = @employeeNip AND m.archived_at IS NULL';
+      const workspaces = await query(pool, `SELECT w.workspace_id AS id, w.name, ${all ? "N'owner'" : 'm.role'} AS role,
         (SELECT COUNT(*) FROM dbo.pms_project p WHERE p.workspace_id = w.workspace_id AND p.archived_at IS NULL) AS projectCount,
         (SELECT COUNT(*) FROM dbo.pms_workspace_member mm WHERE mm.workspace_id = w.workspace_id AND mm.archived_at IS NULL) AS memberCount,
         (SELECT COUNT(*) ${taskScope}) AS taskCount,
         (SELECT COUNT(*) ${taskScope} AND t.status = N'completed') AS doneCount,
         (SELECT COUNT(*) ${taskScope} AND t.status <> N'completed' AND t.plan_end_date < @today) AS lateCount
-        FROM dbo.pms_workspace w JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id AND m.employee_nip = @employeeNip AND m.archived_at IS NULL
+        FROM dbo.pms_workspace w ${memberJoin}
         WHERE w.archived_at IS NULL ORDER BY w.name, w.workspace_id`, params);
       const upcoming = await query(pool, `SELECT TOP (8) t.task_id AS id, t.title, t.plan_end_date AS dueDate, t.status, p.project_id AS projectId, p.name AS projectName, w.workspace_id AS workspaceId, w.name AS workspaceName
-        FROM dbo.pms_task t JOIN dbo.pms_project p ON p.project_id = t.project_id JOIN dbo.pms_workspace w ON w.workspace_id = p.workspace_id JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id AND m.employee_nip = @employeeNip AND m.archived_at IS NULL
+        FROM dbo.pms_task t JOIN dbo.pms_project p ON p.project_id = t.project_id JOIN dbo.pms_workspace w ON w.workspace_id = p.workspace_id ${memberJoin}
         WHERE p.archived_at IS NULL AND t.archived_at IS NULL AND w.archived_at IS NULL AND t.pic_nip = @employeeNip AND t.status <> N'completed' AND t.plan_end_date <= DATEADD(day, 14, @today)
         ORDER BY t.plan_end_date, t.task_id`, params);
       const activity = await query(pool, `SELECT TOP (8) a.task_activity_id AS id, a.actor_nip AS actorNip, e.name AS actorName, a.event_type AS eventType, a.occurred_at AS occurredAt, t.title AS taskTitle, w.workspace_id AS workspaceId, w.name AS workspaceName
-        FROM dbo.pms_task_activity a JOIN dbo.pms_task t ON t.task_id = a.task_id JOIN dbo.pms_project p ON p.project_id = t.project_id JOIN dbo.pms_workspace w ON w.workspace_id = p.workspace_id JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id AND m.employee_nip = @employeeNip AND m.archived_at IS NULL
+        FROM dbo.pms_task_activity a JOIN dbo.pms_task t ON t.task_id = a.task_id JOIN dbo.pms_project p ON p.project_id = t.project_id JOIN dbo.pms_workspace w ON w.workspace_id = p.workspace_id ${memberJoin}
         OUTER APPLY (SELECT TOP (1) RTRIM(he.Name) AS name FROM dbo.hris_Employee he WHERE he.NIP = a.actor_nip) e
         WHERE w.archived_at IS NULL
         ORDER BY a.occurred_at DESC, a.task_activity_id DESC`, params);
@@ -70,31 +74,43 @@ function createPmsStore({ pool, sql }) {
     },
     // Projects the employee owns or is a project member of, limited to workspaces they still belong to.
     // The owner is not written to pms_project_member when a project is created, so owner_nip must count too.
-    async listMyProjects({ nip }) {
+    // all = true (department 0700): every project in every workspace.
+    async listMyProjects({ nip, all = false }) {
+      const memberJoin = all ? '' : 'JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id AND m.employee_nip = @employeeNip AND m.archived_at IS NULL';
+      const involved = all ? '' : 'AND (p.owner_nip = @employeeNip OR EXISTS (SELECT 1 FROM dbo.pms_project_member pm WHERE pm.project_id = p.project_id AND pm.employee_nip = @employeeNip))';
       return query(pool, `SELECT p.project_id AS id, p.name, p.status, p.priority, p.plan_start_date AS planStartDate, p.plan_end_date AS planEndDate, p.workspace_id AS workspaceId, w.name AS workspaceName,
           (SELECT COUNT(*) FROM dbo.pms_task t WHERE t.project_id = p.project_id AND t.archived_at IS NULL) AS taskCount,
           (SELECT COUNT(*) FROM dbo.pms_task t WHERE t.project_id = p.project_id AND t.archived_at IS NULL AND t.status = N'completed') AS doneCount
         FROM dbo.pms_project p
         JOIN dbo.pms_workspace w ON w.workspace_id = p.workspace_id
-        JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id AND m.employee_nip = @employeeNip AND m.archived_at IS NULL
+        ${memberJoin}
         WHERE p.archived_at IS NULL AND w.archived_at IS NULL
-          AND (p.owner_nip = @employeeNip OR EXISTS (SELECT 1 FROM dbo.pms_project_member pm WHERE pm.project_id = p.project_id AND pm.employee_nip = @employeeNip))
+          ${involved}
         ORDER BY w.name, p.name, p.project_id`, [['employeeNip', nipType, nip]]);
     },
     // Tasks in projects the employee owns or is a project member of (same scope as listMyProjects).
     // Tasks where the employee is PIC. With all = true (privileged departments) every task in their workspaces is returned.
-    async listMyTasks({ nip, all = false }) {
-      return query(pool, `SELECT TOP (200) t.task_id AS id, t.title, t.status, t.priority, t.plan_end_date AS dueDate, t.pic_nip AS picNip, p.project_id AS projectId, p.name AS projectName, w.workspace_id AS workspaceId, w.name AS workspaceName
+    async listMyTasks({ nip, all = false, everywhere = false }) {
+      // everywhere = true (department 0700): tasks of every workspace, not just the ones the employee belongs to.
+      const memberJoin = everywhere ? '' : 'JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id AND m.employee_nip = @employeeNip AND m.archived_at IS NULL';
+      return query(pool, `SELECT TOP (${everywhere ? 1000 : 200}) t.task_id AS id, t.title, t.status, t.priority, t.plan_end_date AS dueDate, t.pic_nip AS picNip, p.project_id AS projectId, p.name AS projectName, w.workspace_id AS workspaceId, w.name AS workspaceName
         FROM dbo.pms_task t
         JOIN dbo.pms_project p ON p.project_id = t.project_id
         JOIN dbo.pms_workspace w ON w.workspace_id = p.workspace_id
-        JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id AND m.employee_nip = @employeeNip AND m.archived_at IS NULL
+        ${memberJoin}
         WHERE t.archived_at IS NULL AND p.archived_at IS NULL AND w.archived_at IS NULL
           AND (@allTasks = 1 OR t.pic_nip = @employeeNip)
         ORDER BY CASE WHEN t.status = N'completed' THEN 1 ELSE 0 END, t.plan_end_date, t.task_id`, [['employeeNip', nipType, nip], ['allTasks', sql.Bit, all ? 1 : 0]]);
     },
     // Members of every workspace the employee still belongs to.
-    async listMyMembers({ nip }) {
+    async listMyMembers({ nip, all = false }) {
+      // all = true (department 0700): members of every workspace.
+      if (all) return query(pool, `SELECT w.workspace_id AS workspaceId, w.name AS workspaceName, mm.employee_nip AS nip, RTRIM(e.Name) AS name, mm.role
+        FROM dbo.pms_workspace w
+        JOIN dbo.pms_workspace_member mm ON mm.workspace_id = w.workspace_id AND mm.archived_at IS NULL
+        LEFT JOIN dbo.hris_Employee e ON e.NIP = mm.employee_nip
+        WHERE w.archived_at IS NULL
+        ORDER BY w.name, mm.role, e.Name, mm.employee_nip`);
       return query(pool, `SELECT w.workspace_id AS workspaceId, w.name AS workspaceName, mm.employee_nip AS nip, RTRIM(e.Name) AS name, mm.role
         FROM dbo.pms_workspace_member m
         JOIN dbo.pms_workspace w ON w.workspace_id = m.workspace_id
@@ -119,7 +135,12 @@ function createPmsStore({ pool, sql }) {
     async getWorkspaceMembers({ workspaceId }) {
       return query(pool, `SELECT m.employee_nip AS nip, e.Name AS name, m.role FROM dbo.pms_workspace_member m LEFT JOIN dbo.hris_Employee e ON e.NIP = m.employee_nip WHERE m.workspace_id = @workspaceId AND m.archived_at IS NULL ORDER BY m.employee_nip`, [['workspaceId', workspaceIdType, workspaceId]]);
     },
-    async getWorkspace({ workspaceId, nip }) {
+    async getWorkspace({ workspaceId, nip, all = false }) {
+      // all = true (department 0700): any active workspace, with the owner role even for non-members.
+      if (all) {
+        const [anyWorkspace] = await query(pool, "SELECT w.workspace_id AS workspaceId, w.name, w.description, w.visibility, w.created_at AS createdAt, N'owner' AS role FROM dbo.pms_workspace w WHERE w.workspace_id = @workspaceId AND w.archived_at IS NULL", [['workspaceId', workspaceIdType, workspaceId]]);
+        return anyWorkspace || null;
+      }
       const [workspace] = await query(pool, `SELECT w.workspace_id AS workspaceId, w.name, w.description, w.visibility, w.created_at AS createdAt, m.role FROM dbo.pms_workspace w JOIN dbo.pms_workspace_member m ON m.workspace_id = w.workspace_id WHERE w.workspace_id = @workspaceId AND m.employee_nip = @employeeNip AND ${activeMembership} AND w.archived_at IS NULL`, [['workspaceId', workspaceIdType, workspaceId], ['employeeNip', nipType, nip]]);
       return workspace || null;
     },
@@ -149,12 +170,13 @@ function createPmsStore({ pool, sql }) {
         throw error;
       }
     },
-    async createProject({ workspaceId, name, description = '', ownerNip, memberNips = [], priority, planStartDate, planEndDate }) {
+    async createProject({ workspaceId, name, description = '', ownerNip, memberNips = [], priority, planStartDate, planEndDate, allowNonMember = false }) {
       const tx = pool.transaction();
       await tx.begin();
       try {
         const members = await query(tx, 'SELECT 1 AS isMember FROM dbo.pms_workspace_member WHERE workspace_id = @workspaceId AND employee_nip = @employeeNip AND archived_at IS NULL', [['workspaceId', workspaceIdType, workspaceId], ['employeeNip', nipType, ownerNip]]);
-        if (!members.length) throw new Error('project owner must be a workspace member');
+        // Department 0700 may create projects in workspaces they do not belong to (allowNonMember).
+        if (!members.length && !allowNonMember) throw new Error('project owner must be a workspace member');
         for (const employeeNip of new Set(memberNips)) {
           const existing = await query(tx, 'SELECT 1 AS isMember FROM dbo.pms_workspace_member WHERE workspace_id = @workspaceId AND employee_nip = @employeeNip AND archived_at IS NULL', [['workspaceId', workspaceIdType, workspaceId], ['employeeNip', nipType, employeeNip]]);
           if (!existing.length) await query(tx, "INSERT INTO dbo.pms_workspace_member (workspace_id, employee_nip, role) VALUES (@workspaceId, @employeeNip, N'member')", [['workspaceId', workspaceIdType, workspaceId], ['employeeNip', nipType, employeeNip]]);
@@ -250,7 +272,7 @@ function createPmsStore({ pool, sql }) {
       return query(pool, 'SELECT project_id AS projectId, workspace_id AS workspaceId, name, description, status, owner_nip AS ownerNip, created_at AS createdAt FROM dbo.pms_project WHERE workspace_id = @workspaceId AND archived_at IS NULL ORDER BY project_id', [['workspaceId', workspaceIdType, workspaceId]]);
     },
     async listProjectTasks({ workspaceId, projectId }) {
-      const tasks = await query(pool, "SELECT t.task_id AS taskId, t.title, t.description, t.status, t.priority, t.plan_start_date AS planStartDate, t.plan_end_date AS planEndDate, t.actual_end_at AS actualEndDate, t.created_at AS createdAt, t.updated_at AS updatedAt, t.pic_nip AS picNip, e.Name AS picName, dep.NamaDepartemen AS picDepartment FROM dbo.pms_task t JOIN dbo.pms_project p ON p.project_id = t.project_id LEFT JOIN dbo.hris_Employee e ON e.NIP = t.pic_nip OUTER APPLY (SELECT TOP (1) RTRIM(m.NamaDepartemen) AS NamaDepartemen FROM dbo.MASCOSTCENTER m WHERE RTRIM(m.DepartID) = RTRIM(e.DepartID) ORDER BY m.compcode) dep WHERE p.workspace_id = @workspaceId AND p.project_id = @projectId AND p.archived_at IS NULL AND t.archived_at IS NULL ORDER BY t.plan_start_date, t.task_id", [['workspaceId', workspaceIdType, workspaceId], ['projectId', workspaceIdType, projectId]]);
+      const tasks = await query(pool, "SELECT t.task_id AS taskId, t.title, t.description, t.status, t.priority, t.plan_start_date AS planStartDate, t.plan_end_date AS planEndDate, t.actual_start_at AS actualStartDate, t.actual_end_at AS actualEndDate, t.actual_start_reason AS actualStartReason, t.actual_end_reason AS actualEndReason, t.created_at AS createdAt, t.updated_at AS updatedAt, t.pic_nip AS picNip, e.Name AS picName, dep.NamaDepartemen AS picDepartment FROM dbo.pms_task t JOIN dbo.pms_project p ON p.project_id = t.project_id LEFT JOIN dbo.hris_Employee e ON e.NIP = t.pic_nip OUTER APPLY (SELECT TOP (1) RTRIM(m.NamaDepartemen) AS NamaDepartemen FROM dbo.MASCOSTCENTER m WHERE RTRIM(m.DepartID) = RTRIM(e.DepartID) ORDER BY m.compcode) dep WHERE p.workspace_id = @workspaceId AND p.project_id = @projectId AND p.archived_at IS NULL AND t.archived_at IS NULL ORDER BY t.plan_start_date, t.task_id", [['workspaceId', workspaceIdType, workspaceId], ['projectId', workspaceIdType, projectId]]);
       for (const task of tasks) task.picName = task.picName ? String(task.picName).trim() : null;
       for (const task of tasks) task.activities = await query(pool, 'SELECT task_activity_id AS activityId, actor_nip AS actorNip, event_type AS eventType, before_json AS beforeJson, after_json AS afterJson, occurred_at AS occurredAt FROM dbo.pms_task_activity WHERE task_id = @taskId ORDER BY occurred_at DESC, task_activity_id DESC', [['taskId', workspaceIdType, task.taskId]]);
       return tasks;
@@ -300,15 +322,17 @@ function createPmsStore({ pool, sql }) {
         return true;
       } catch (error) { try { await tx.rollback(); } catch {} throw error; }
     },
-    async updateTaskCompletion({ workspaceId, projectId, taskId, actorNip, status, actualEndDate }) {
+    async updateTaskCompletion({ workspaceId, projectId, taskId, actorNip, status, actualStartDate = null, actualEndDate, actualStartReason = null, actualEndReason = null }) {
       const tx = pool.transaction(); await tx.begin();
       try {
-        const [before] = await query(tx, 'SELECT t.task_id AS taskId, t.status, t.actual_end_at AS actualEndDate FROM dbo.pms_task t WITH (UPDLOCK, HOLDLOCK) JOIN dbo.pms_project p ON p.project_id = t.project_id WHERE t.task_id = @taskId AND t.project_id = @projectId AND p.workspace_id = @workspaceId AND p.archived_at IS NULL AND t.archived_at IS NULL', [['workspaceId', workspaceIdType, workspaceId], ['projectId', workspaceIdType, projectId], ['taskId', workspaceIdType, taskId]]);
+        const [before] = await query(tx, 'SELECT t.task_id AS taskId, t.status, t.actual_end_at AS actualEndDate, t.actual_start_at AS actualStartDate, t.actual_start_reason AS actualStartReason, t.actual_end_reason AS actualEndReason FROM dbo.pms_task t WITH (UPDLOCK, HOLDLOCK) JOIN dbo.pms_project p ON p.project_id = t.project_id WHERE t.task_id = @taskId AND t.project_id = @projectId AND p.workspace_id = @workspaceId AND p.archived_at IS NULL AND t.archived_at IS NULL', [['workspaceId', workspaceIdType, workspaceId], ['projectId', workspaceIdType, projectId], ['taskId', workspaceIdType, taskId]]);
         if (!before) { await tx.rollback(); return null; }
         const oldDate = before.actualEndDate ? new Date(before.actualEndDate).toISOString().slice(0, 10) : null;
-        if (before.status === toDbStatus(status) && oldDate === actualEndDate) { await tx.commit(); return before; }
-        const [task] = await query(tx, 'UPDATE dbo.pms_task SET status = @status, actual_end_at = @actualEndDate, updated_at = SYSUTCDATETIME() OUTPUT INSERTED.task_id AS taskId, INSERTED.status, INSERTED.priority, INSERTED.actual_end_at AS actualEndDate WHERE task_id = @taskId AND project_id = @projectId', [['taskId', workspaceIdType, taskId], ['projectId', workspaceIdType, projectId], ['status', sql.NVarChar(40), toDbStatus(status)], ['actualEndDate', sql.Date, actualEndDate]]);
-        await query(tx, "INSERT INTO dbo.pms_task_activity (task_id, actor_nip, event_type, before_json, after_json, occurred_at) VALUES (@taskId, @actorNip, N'status_changed', @beforeJson, @afterJson, SYSUTCDATETIME())", [['taskId', workspaceIdType, taskId], ['actorNip', nipType, actorNip], ['beforeJson', textType, JSON.stringify({ status: before.status, actualEndDate: oldDate })], ['afterJson', textType, JSON.stringify({ status: toDbStatus(status), actualEndDate })]]);
+        const oldStart = before.actualStartDate ? new Date(before.actualStartDate).toISOString().slice(0, 10) : null;
+        const oldStartReason = before.actualStartReason ?? null, oldEndReason = before.actualEndReason ?? null;
+        if (before.status === toDbStatus(status) && oldDate === actualEndDate && oldStart === actualStartDate && oldStartReason === actualStartReason && oldEndReason === actualEndReason) { await tx.commit(); return before; }
+        const [task] = await query(tx, 'UPDATE dbo.pms_task SET status = @status, actual_start_at = @actualStartDate, actual_end_at = @actualEndDate, actual_start_reason = @actualStartReason, actual_end_reason = @actualEndReason, updated_at = SYSUTCDATETIME() OUTPUT INSERTED.task_id AS taskId, INSERTED.status, INSERTED.priority, INSERTED.actual_start_at AS actualStartDate, INSERTED.actual_end_at AS actualEndDate, INSERTED.actual_start_reason AS actualStartReason, INSERTED.actual_end_reason AS actualEndReason WHERE task_id = @taskId AND project_id = @projectId', [['taskId', workspaceIdType, taskId], ['projectId', workspaceIdType, projectId], ['status', sql.NVarChar(40), toDbStatus(status)], ['actualStartDate', sql.Date, actualStartDate], ['actualEndDate', sql.Date, actualEndDate], ['actualStartReason', sql.NVarChar(500), actualStartReason], ['actualEndReason', sql.NVarChar(500), actualEndReason]]);
+        await query(tx, "INSERT INTO dbo.pms_task_activity (task_id, actor_nip, event_type, before_json, after_json, occurred_at) VALUES (@taskId, @actorNip, N'status_changed', @beforeJson, @afterJson, SYSUTCDATETIME())", [['taskId', workspaceIdType, taskId], ['actorNip', nipType, actorNip], ['beforeJson', textType, JSON.stringify({ status: before.status, actualStartDate: oldStart, actualEndDate: oldDate, actualStartReason: oldStartReason, actualEndReason: oldEndReason })], ['afterJson', textType, JSON.stringify({ status: toDbStatus(status), actualStartDate, actualEndDate, actualStartReason, actualEndReason })]]);
         await tx.commit(); return task || null;
       } catch (error) { try { await tx.rollback(); } catch {} throw error; }
     }

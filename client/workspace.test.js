@@ -30,9 +30,25 @@ test('project detail supports the role-based task workflow', () => {
   assert.match(workspace, /className="project-detail"/);
   assert.match(workspace, /api\/workspaces\/.*\/tasks/);
   assert.match(workspace, /Task baru/);
-  assert.match(workspace, /Tanggal selesai aktual/);
   assert.match(workspace, /activities/);
   assert.match(styles, /\.project-detail/);
+});
+
+test('marking a task done asks to confirm the actual start and end dates', () => {
+  const dialog = read('components/CompletionDialog.jsx');
+  assert.match(dialog, /Tanggal mulai aktual/);
+  assert.match(dialog, /Tanggal selesai aktual/);
+  assert.match(dialog, /Tanggal selesai tidak boleh sebelum tanggal mulai/);
+  // A reason is required when the task started before its plan or finished after it.
+  assert.match(dialog, /Alasan mulai lebih awal dari rencana/);
+  assert.match(dialog, /Alasan selesai melewati rencana/);
+  assert.match(dialog, /Alasan wajib diisi karena task dimulai sebelum rencana/);
+  assert.match(dialog, /Alasan wajib diisi karena task selesai melewati rencana/);
+  // Both entry points (Gantt checkbox and the Selesai status button) open the dialog instead of finishing at once.
+  assert.match(workspace, /import \{ CompletionDialog \}/);
+  assert.match(workspace, /setCompletingTask\(task\)/);
+  assert.match(workspace, /<CompletionDialog task=\{task\}/);
+  assert.doesNotMatch(workspace, /actualEndDate: todayIso\(\)/);
 });
 
 test('profile is available in both the topbar and the sidebar and shares one logout menu', () => {
@@ -168,7 +184,11 @@ test('project detail offers a Gantt view next to the manual task list', () => {
   assert.match(workspace, /<GanttChart tasks=\{tasks\} editable=\{manager\}/);
   assert.match(workspace, /<TaskPanel key=|<TaskPanel /);
   assert.match(gantt, /Date\.UTC\(/);
-  assert.match(gantt, /onPointerDown=\{event => onPointerDown\(event, item\)\}/);
+  assert.match(gantt, /onPointerDown=\{event => \{ hideTip\(\); onPointerDown\(event, item\); \}\}/);
+  // Hovering a task shows a card with its plan, actual dates and the reasons for starting early or finishing late.
+  assert.match(gantt, /function GanttTip/);
+  assert.match(gantt, /Alasan mulai lebih awal/);
+  assert.match(gantt, /Alasan melewati rencana/);
   assert.match(gantt, /data-mode="start"/);
   assert.match(gantt, /data-mode="end"/);
   assert.match(gantt, /onKeyDown=\{event => onBarKeyDown\(event, item\)\}/);

@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Download, FileText, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
 import { DateField } from './FormControls';
 import { GanttReport } from './GanttReport';
@@ -43,21 +44,66 @@ function csvCell(value) {
   return `"${String(value ?? '').replace(/"/g, '""')}"`;
 }
 
+const fullDayFormat = new Intl.DateTimeFormat('id-ID', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+
+// Hover card for one task: plan, actual dates, PIC and the reasons given when it started early or finished late.
+// It follows the pointer, ignores clicks (pointer-events: none) and sits in the workspace layout so the theme applies.
+function GanttTip({ item, today, x, y }) {
+  const { task, start, end, actualStart, actual } = item;
+  const done = task.status === 'done';
+  const late = !done && end < today;
+  const kind = done ? 'done' : late ? 'late' : task.status === 'in_progress' ? 'progress' : 'planning';
+  const label = { done: 'Selesai', late: 'Melewati tenggat', progress: 'Sedang dikerjakan', planning: 'Rencana' }[kind];
+  const days = (from, to) => Math.round((to - from) / DAY_MS) + 1;
+  const gap = (a, b) => Math.round((a - b) / DAY_MS);
+  const finished = done && actual !== null;
+  // Older finished tasks have no recorded actual start, so only their end can be compared with the plan.
+  const planDays = days(start, end);
+  const actualDays = finished && actualStart !== null ? days(actualStart, actual) : null;
+  const startGap = finished && actualStart !== null ? gap(actualStart, start) : null; // < 0: started early
+  const endGap = finished ? gap(actual, end) : null; // > 0: finished late
+  const lengthGap = actualDays === null ? null : actualDays - planDays;
+  const startNote = startGap === null ? ['-', ''] : startGap === 0 ? ['Tepat waktu', 'is-ok'] : startGap < 0 ? [`${-startGap} hari lebih awal`, 'is-early'] : [`${startGap} hari lebih lambat`, 'is-slow'];
+  const endNote = endGap === null ? ['-', ''] : endGap === 0 ? ['Tepat waktu', 'is-ok'] : endGap > 0 ? [`${endGap} hari terlambat`, 'is-late'] : [`${-endGap} hari lebih cepat`, 'is-fast'];
+  const lengthNote = lengthGap === null ? ['-', ''] : lengthGap === 0 ? ['Sama', 'is-ok'] : lengthGap > 0 ? [`+${lengthGap} hari`, 'is-slow'] : [`${lengthGap} hari`.replace('-', '−'), 'is-fast'];
+  return createPortal(<div className={`gantt-tip is-${x > window.innerWidth / 2 ? 'left' : 'right'} is-${y > window.innerHeight / 2 ? 'up' : 'down'}`} role="tooltip" style={{ left: x, top: y }}>
+    <div className="gantt-tip-head"><strong>{task.title}</strong><span className={`gantt-tip-status is-${kind}`}>{label}</span></div>
+    {task.picName && <p className="gantt-tip-pic">PIC: {task.picName}</p>}
+    <table className="gantt-tip-table">
+      <thead><tr><th scope="col"><span className="sr-only">Jenis</span></th><th scope="col">Mulai</th><th scope="col">Selesai</th><th scope="col">Durasi</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Rencana</th><td>{fullDayFormat.format(start)}</td><td>{fullDayFormat.format(end)}</td><td>{planDays} hari</td></tr>
+        {finished
+          ? <tr><th scope="row">Aktual</th><td>{actualStart !== null ? fullDayFormat.format(actualStart) : '-'}</td><td>{fullDayFormat.format(actual)}</td><td>{actualDays !== null ? `${actualDays} hari` : '-'}</td></tr>
+          : <tr><th scope="row">Aktual</th><td className="gantt-tip-pending" colSpan={3}>Belum selesai</td></tr>}
+        {finished && <tr className="gantt-tip-gap"><th scope="row">Selisih</th><td className={startNote[1]}>{startNote[0]}</td><td className={endNote[1]}>{endNote[0]}</td><td className={lengthNote[1]}>{lengthNote[0]}</td></tr>}
+      </tbody>
+    </table>
+    {task.actualStartReason && <p className="gantt-tip-reason"><strong>Alasan mulai lebih awal</strong>{task.actualStartReason}</p>}
+    {task.actualEndReason && <p className="gantt-tip-reason"><strong>Alasan melewati rencana</strong>{task.actualEndReason}</p>}
+  </div>, document.querySelector('.workspace-layout') ?? document.body);
+}
+
 export function GanttChart({ tasks, editable = false, title = 'Timeline proyek', workspaceName = '', team = [], canToggle, onUpdateDates, onToggleDone, onDelete }) {
   const rootRef = useRef(null);
   const [drag, setDrag] = useState(null); // { id, mode, startX, origStart, origEnd, delta }
   const [rangeEdit, setRangeEdit] = useState(null); // task id whose start/end editor is open
   const [rangeError, setRangeError] = useState('');
   const [scale, setScale] = useState('day'); // 'day' (default) or 'week', changed with the zoom buttons
+  const [tip, setTip] = useState(null); // { id, x, y }: task under the pointer and where the hover card goes
+  const showTip = (event, item) => { if (event.pointerType !== 'touch') setTip({ id: item.task.id, x: event.clientX, y: event.clientY }); };
+  const hideTip = () => setTip(null);
 
   const items = tasks
-    .map(task => ({ task, start: toUtcDay(task.planStartDate), end: toUtcDay(task.planEndDate), actual: toUtcDay(task.actualEndDate) }))
+    .map(task => ({ task, start: toUtcDay(task.planStartDate), end: toUtcDay(task.planEndDate), actualStart: toUtcDay(task.actualStartDate), actual: toUtcDay(task.actualEndDate) }))
     .filter(item => item.start !== null && item.end !== null && item.end >= item.start);
 
   const today = todayUtcDay();
   // The range always starts on the first day of a month and covers at least two full calendar months.
-  const minDate = new Date(Math.min(...items.map(item => item.start), today));
-  const maxDate = new Date(Math.max(...items.map(item => item.end), today));
+  // Actual dates count too, so work that started early or finished late is never cut off.
+  const actualDays = items.flatMap(item => [item.actualStart, item.actual]).filter(value => value !== null);
+  const minDate = new Date(Math.min(...items.map(item => item.start), ...actualDays, today));
+  const maxDate = new Date(Math.max(...items.map(item => item.end), ...actualDays, today));
   const min = Date.UTC(minDate.getUTCFullYear(), minDate.getUTCMonth(), 1);
   const monthSpan = (maxDate.getUTCFullYear() - minDate.getUTCFullYear()) * 12 + maxDate.getUTCMonth() - minDate.getUTCMonth() + 1;
   const max = Date.UTC(maxDate.getUTCFullYear(), maxDate.getUTCMonth() + (monthSpan < 2 ? 2 : 1), 0);
@@ -152,11 +198,11 @@ export function GanttChart({ tasks, editable = false, title = 'Timeline proyek',
 
   // Exports every task that has valid dates as a CSV file (UTF-8 with BOM so Excel reads Indonesian text correctly).
   function exportCsv() {
-    const header = ['Task', 'PIC', 'Mulai', 'Selesai', 'Status', 'Selesai aktual'];
-    const rows = items.map(({ task, start, end, actual }) => {
+    const header = ['Task', 'PIC', 'Mulai', 'Selesai', 'Status', 'Mulai aktual', 'Selesai aktual', 'Alasan mulai lebih awal', 'Alasan melewati rencana'];
+    const rows = items.map(({ task, start, end, actualStart, actual }) => {
       const done = task.status === 'done';
       const status = done ? 'Selesai' : end < today ? 'Melewati tenggat' : task.status === 'in_progress' ? 'Sedang dikerjakan' : 'Rencana';
-      return [task.title, task.picName || '', isoFromUtcDay(start), isoFromUtcDay(end), status, actual === null ? '' : isoFromUtcDay(actual)];
+      return [task.title, task.picName || '', isoFromUtcDay(start), isoFromUtcDay(end), status, actualStart === null ? '' : isoFromUtcDay(actualStart), actual === null ? '' : isoFromUtcDay(actual), task.actualStartReason || '', task.actualEndReason || ''];
     });
     const csv = [header, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n');
     const url = URL.createObjectURL(new Blob([`﻿${csv}`], { type: 'text/csv;charset=utf-8' }));
@@ -253,15 +299,16 @@ export function GanttChart({ tasks, editable = false, title = 'Timeline proyek',
           const barLabel = `${task.title}: ${dayFormat.format(startTime)} sampai ${dayFormat.format(endTime)}, ${statusText}`;
           const durationDays = endIndex - startIndex + 1;
           const actualIndex = actual === null ? -1 : indexOf(actual);
-          // Actual start is not tracked separately, so the actual bar starts at the planned start.
-          const actualStartIndex = actualIndex >= 0 ? Math.min(indexOf(item.start), actualIndex) : -1;
+          // The actual bar starts at the recorded actual start. Older finished tasks have none, so they fall back to the planned start.
+          const actualFrom = item.actualStart ?? item.start;
+          const actualStartIndex = actualIndex >= 0 ? Math.min(indexOf(actualFrom), actualIndex) : -1;
           const actualLate = actual !== null && actual > item.end;
           const startCol = colOf(startIndex);
           const endCol = colOf(endIndex);
           return <div className="gantt-row" key={task.id}>
             <div className="gantt-label">
               {onToggleDone && (!canToggle || canToggle(task)) && <button type="button" className={`gantt-check${done ? ' is-done' : ''}`} aria-pressed={done} aria-label={`${done ? 'Buka kembali' : 'Tandai selesai'} ${task.title}`} onClick={() => onToggleDone(task)}>{done && <Check size={12} aria-hidden="true" />}</button>}
-              <div className="gantt-label-text">
+              <div className="gantt-label-text" onPointerEnter={event => showTip(event, item)} onPointerMove={event => showTip(event, item)} onPointerLeave={hideTip}>
                 <span className="gantt-task-title">{task.title}</span>
                 <small>{dayFormat.format(item.start)} – {dayFormat.format(item.end)}</small>
               </div>
@@ -277,9 +324,10 @@ export function GanttChart({ tasks, editable = false, title = 'Timeline proyek',
                 tabIndex={editable ? 0 : undefined}
                 aria-label={barLabel + (editable ? '. Enter untuk mengatur tanggal, panah kiri dan kanan untuk memindah, Shift untuk mengubah tanggal selesai.' : '')}
                 aria-expanded={editable ? rangeEdit === task.id : undefined}
-                title={barLabel}
-                onPointerDown={event => onPointerDown(event, item)}
-                onPointerMove={onPointerMove}
+                onPointerEnter={event => showTip(event, item)}
+                onPointerLeave={hideTip}
+                onPointerDown={event => { hideTip(); onPointerDown(event, item); }}
+                onPointerMove={event => { onPointerMove(event); showTip(event, item); }}
                 onPointerUp={() => onPointerUp(item)}
                 onPointerCancel={() => setDrag(null)}
                 onKeyDown={event => onBarKeyDown(event, item)}
@@ -292,7 +340,7 @@ export function GanttChart({ tasks, editable = false, title = 'Timeline proyek',
               <div className="gantt-track gantt-track-actual" style={trackStyle}>
                 {todayIndex >= 0 && todayIndex < total && <span className="gantt-today" style={{ left: (colOf(todayIndex) + 0.5) * colPx }} aria-hidden="true" />}
                 {actual !== null && actualStartIndex >= 0 && actualIndex < total
-                  ? <span className={`gantt-bar is-actual${actualLate ? ' is-actual-late' : ''}`} style={{ left: colOf(actualStartIndex) * colPx + 2, width: (colOf(actualIndex) - colOf(actualStartIndex) + 1) * colPx - 4 }} role="img" aria-label={`Aktual: ${dayFormat.format(item.start)} sampai ${dayFormat.format(actual)}${actualLate ? ', melewati rencana' : ''}`} title={`Aktual: ${dayFormat.format(item.start)} sampai ${dayFormat.format(actual)}`} />
+                  ? <span className={`gantt-bar is-actual${actualLate ? ' is-actual-late' : ''}`} style={{ left: colOf(actualStartIndex) * colPx + 2, width: (colOf(actualIndex) - colOf(actualStartIndex) + 1) * colPx - 4 }} role="img" aria-label={`Aktual: ${dayFormat.format(actualFrom)} sampai ${dayFormat.format(actual)}${actualLate ? ', melewati rencana' : ''}${task.actualStartReason ? `. Alasan mulai lebih awal: ${task.actualStartReason}` : ''}${task.actualEndReason ? `. Alasan melewati rencana: ${task.actualEndReason}` : ''}`} onPointerEnter={event => showTip(event, item)} onPointerMove={event => showTip(event, item)} onPointerLeave={hideTip} />
                   : <span className="gantt-pending">Aktual muncul setelah task selesai</span>}
               </div>
             </div>
@@ -300,5 +348,6 @@ export function GanttChart({ tasks, editable = false, title = 'Timeline proyek',
         })}
       </div>
     </div>
+    {tip && !drag && (() => { const hovered = items.find(candidate => candidate.task.id === tip.id); return hovered ? <GanttTip item={hovered} today={today} x={tip.x} y={tip.y} /> : null; })()}
   </div>;
 }

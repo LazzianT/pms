@@ -202,7 +202,7 @@ test('creates project task scoped to project with planned dates', async () => {
 
 test('updates completion with before and after snapshots and no event for no-op', async () => {
   const { pool, calls } = fakePool();
-  const result = await createPmsStore({ pool, sql }).updateTaskCompletion({ workspaceId: 9, projectId: 3, taskId: 7, actorNip: '000123', status: 'done', actualEndDate: '2026-01-02' });
+  const result = await createPmsStore({ pool, sql }).updateTaskCompletion({ workspaceId: 9, projectId: 3, taskId: 7, actorNip: '000123', status: 'done', actualStartDate: '2026-01-01', actualEndDate: '2026-01-02' });
   assert.equal(result.taskId, 7);
   assert.ok(calls.some(call => /INSERT INTO dbo\.pms_task_activity/.test(call[1] || '') && call[2].actorNip === '000123'));
   assert.deepEqual(calls.map(call => call[0]).filter(Boolean), ['begin', 'tx', 'tx', 'tx', 'commit']);
@@ -213,7 +213,7 @@ test('updates completion with before and after snapshots and no event for no-op'
 
 test('rolls back completion when activity history insert fails', async () => {
   const { pool, calls } = fakePool({ failTaskActivity: true });
-  await assert.rejects(createPmsStore({ pool, sql }).updateTaskCompletion({ workspaceId: 9, projectId: 3, taskId: 7, actorNip: '000123', status: 'done', actualEndDate: '2026-01-02' }), /activity insert failed/);
+  await assert.rejects(createPmsStore({ pool, sql }).updateTaskCompletion({ workspaceId: 9, projectId: 3, taskId: 7, actorNip: '000123', status: 'done', actualStartDate: '2026-01-01', actualEndDate: '2026-01-02' }), /activity insert failed/);
   assert.equal(calls.at(-1)[0], 'rollback');
 });
 

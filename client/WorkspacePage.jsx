@@ -3,6 +3,7 @@ import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-route
 import { ArrowLeft, ArrowRight, CalendarDays, CheckSquare, CircleCheck, ChevronsUpDown, Folder, LayoutGrid, LogOut, Menu, Pencil, Plus, Sunrise, Trash2, TriangleAlert, Users, UserRound, X } from 'lucide-react';
 import { DateField, SelectField } from './components/FormControls';
 import { GanttChart } from './components/GanttChart';
+import { CompletionDialog } from './components/CompletionDialog';
 import './workspace.css';
 
 const PRIORITY_OPTIONS = [{ value: 'low', label: 'Rendah' }, { value: 'medium', label: 'Sedang' }, { value: 'high', label: 'Tinggi' }];
@@ -91,14 +92,10 @@ function TaskStatusControl({ task, busy, onEdit }) {
       {TASK_STATUS_OPTIONS.map(([value, label]) => <button key={value} type="button" className={task.status === value ? 'is-active' : ''} aria-pressed={task.status === value} disabled={busy} onClick={() => {
         if (value === 'done') { if (!done) setCompleting(true); return; }
         setCompleting(false);
-        if (task.status !== value) onEdit(task.id, { status: value, actualEndDate: null });
+        if (task.status !== value) onEdit(task.id, { status: value, actualStartDate: null, actualEndDate: null });
       }}>{label}</button>)}
     </div>
-    {completing && !done && <form className="task-completion-form" onSubmit={event => { event.preventDefault(); const actualEndDate = new FormData(event.currentTarget).get('actualEndDate'); setCompleting(false); onEdit(task.id, { status: 'done', actualEndDate }); }}>
-      <DateField label="Tanggal selesai aktual" name="actualEndDate" required />
-      <button className="workspace-primary" disabled={busy}>Simpan selesai</button>
-      <button type="button" className="workspace-secondary" onClick={() => setCompleting(false)}>Batal</button>
-    </form>}
+    {completing && !done && <CompletionDialog task={task} busy={busy} onCancel={() => setCompleting(false)} onConfirm={dates => { setCompleting(false); onEdit(task.id, { status: 'done', ...dates }); }} />}
   </div>;
 }
 
@@ -412,6 +409,7 @@ function ProjectDetail({ workspaceId, workspaceName, team, nip, canManage, proje
   // Changing the plan range (drag or the range editor) is limited to owners in department 0700.
   const manager = role === 'owner' && Boolean(canManage);
   const [tab, setTab] = useState('timeline');
+  const [completingTask, setCompletingTask] = useState(null);
   const doneTasks = tasks.filter(task => task.status === 'done').length;
   const lateTasks = tasks.filter(task => task.status !== 'done' && task.planEndDate && task.planEndDate.slice(0, 10) < today).length;
   if (!project) return <section className="project-detail"><p className="ws-empty">Proyek tidak ditemukan.</p></section>;
@@ -442,7 +440,8 @@ function ProjectDetail({ workspaceId, workspaceName, team, nip, canManage, proje
           <button type="button" role="tab" id="tab-timeline" aria-selected={tab === 'timeline'} aria-controls="panel-timeline" className={tab === 'timeline' ? 'is-active' : ''} onClick={() => setTab('timeline')}>Timeline</button>
           <button type="button" role="tab" id="tab-tasks" aria-selected={tab === 'tasks'} aria-controls="panel-tasks" className={tab === 'tasks' ? 'is-active' : ''} onClick={() => setTab('tasks')}>Daftar task</button>
         </div>
-        {tab === 'tasks' ? <div key="tasks" className="project-tab-panel" id="panel-tasks" role="tabpanel" aria-labelledby="tab-tasks">{taskPanel}</div> : <div key="timeline" className="project-tab-panel" id="panel-timeline" role="tabpanel" aria-labelledby="tab-timeline">{loading ? <p aria-live="polite" className="ws-empty">Memuat task...</p> : <GanttChart tasks={tasks} editable={manager} title={project?.name || 'Timeline proyek'} workspaceName={workspaceName} team={team} onUpdateDates={(task, planStartDate, planEndDate) => onEdit(task.id, { title: task.title, description: task.description || '', planStartDate, planEndDate, picNip: task.picNip || '' })} canToggle={task => owner || task.picNip === nip} onToggleDone={task => onEdit(task.id, task.status === 'done' ? { status: 'planning', actualEndDate: null } : { status: 'done', actualEndDate: todayIso() })} onDelete={task => { if (window.confirm(`Hapus task ${task.title}?`)) onDelete(task.id); }} />}</div>}
+        {tab === 'tasks' ? <div key="tasks" className="project-tab-panel" id="panel-tasks" role="tabpanel" aria-labelledby="tab-tasks">{taskPanel}</div> : <div key="timeline" className="project-tab-panel" id="panel-timeline" role="tabpanel" aria-labelledby="tab-timeline">{loading ? <p aria-live="polite" className="ws-empty">Memuat task...</p> : <GanttChart tasks={tasks} editable={manager} title={project?.name || 'Timeline proyek'} workspaceName={workspaceName} team={team} onUpdateDates={(task, planStartDate, planEndDate) => onEdit(task.id, { title: task.title, description: task.description || '', planStartDate, planEndDate, picNip: task.picNip || '' })} canToggle={task => owner || task.picNip === nip} onToggleDone={task => { if (task.status === 'done') onEdit(task.id, { status: 'planning', actualStartDate: null, actualEndDate: null }); else setCompletingTask(task); }} onDelete={task => { if (window.confirm(`Hapus task ${task.title}?`)) onDelete(task.id); }} />}</div>}
+        {completingTask && <CompletionDialog task={completingTask} busy={busy} onCancel={() => setCompletingTask(null)} onConfirm={dates => { const target = completingTask; setCompletingTask(null); onEdit(target.id, { status: 'done', ...dates }); }} />}
       </div>
     </div>
   </section>;
@@ -534,7 +533,9 @@ function TaskPanel({ workspaceId, role, canCreate, tasks, loading, busy, onCreat
         <h3 className="ws-task-title">{task.title}</h3>
         {task.description && <p className="task-desc">{task.description}</p>}
         <p className={`task-pic${task.picName ? '' : ' is-empty'}`}><UserRound size={13} aria-hidden="true" />{task.picName ? <>{task.picName}<span className="task-pic-dept"> · {task.picDepartment || 'Departemen belum tersedia'}</span></> : 'PIC belum ditentukan'}</p>
-        <p className="task-meta"><CalendarDays size={13} aria-hidden="true" />{task.planStartDate?.slice(0, 10)} – {task.planEndDate?.slice(0, 10)}{task.actualEndDate && <span> · Selesai {task.actualEndDate.slice(0, 10)}</span>}</p>
+        <p className="task-meta"><CalendarDays size={13} aria-hidden="true" />{task.planStartDate?.slice(0, 10)} – {task.planEndDate?.slice(0, 10)}{task.actualEndDate && <span> · Aktual {task.actualStartDate ? `${task.actualStartDate.slice(0, 10)} – ` : 'selesai '}{task.actualEndDate.slice(0, 10)}</span>}</p>
+        {task.actualStartReason && <p className="task-reason"><strong>Alasan mulai lebih awal:</strong> {task.actualStartReason}</p>}
+        {task.actualEndReason && <p className="task-reason"><strong>Alasan melewati rencana:</strong> {task.actualEndReason}</p>}
         <div className="ws-task-foot">
           <TaskStatusControl key={`${task.id}-${task.status}`} task={task} busy={busy} onEdit={onEdit} />
         </div>

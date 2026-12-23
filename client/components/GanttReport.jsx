@@ -23,9 +23,13 @@ export function GanttReport({ title, workspaceName, items, today, team = [] }) {
   const dates = items.flatMap(item => [item.start, item.end]);
   const rangeMin = Math.min(...dates, today);
   const rangeMax = Math.max(...dates, today);
-  const weekday = new Date(rangeMin).getUTCDay(); // 0 = Sunday
-  const gridStart = rangeMin - ((weekday + 6) % 7) * DAY_MS;
-  const weeks = Math.floor((rangeMax - gridStart) / (7 * DAY_MS)) + 1;
+  // The grid also covers actual dates, so work that started early or finished late still fits on the page.
+  const actualDays = items.flatMap(item => [item.actualStart, item.actual]).filter(value => value !== null && value !== undefined);
+  const gridMin = Math.min(rangeMin, ...actualDays);
+  const gridMax = Math.max(rangeMax, ...actualDays);
+  const weekday = new Date(gridMin).getUTCDay(); // 0 = Sunday
+  const gridStart = gridMin - ((weekday + 6) % 7) * DAY_MS;
+  const weeks = Math.floor((gridMax - gridStart) / (7 * DAY_MS)) + 1;
   const span = weeks * 7;
   const offset = time => Math.round((time - gridStart) / DAY_MS);
   const pct = days => (days / span) * 100;
@@ -90,6 +94,7 @@ export function GanttReport({ title, workspaceName, items, today, team = [] }) {
           const startOffset = offset(row.start);
           const endOffset = offset(row.end);
           const actualOffset = row.actual === null ? null : offset(row.actual);
+          const actualStartOffset = row.actualStart === null || row.actualStart === undefined ? startOffset : offset(row.actualStart);
           const actualLate = actualOffset !== null && row.actual > row.end;
           return <div className="pr-row" key={row.task.id}>
             <div className="pr-label">
@@ -102,7 +107,7 @@ export function GanttReport({ title, workspaceName, items, today, team = [] }) {
                 {todayInGrid && <span className="pr-today" style={{ left: `${pct(offset(today) + 0.5)}%` }} />}
               </div>
               <div className="pr-track pr-track-actual" style={gridLines}>
-                {actualOffset !== null && <span className={`pr-chip is-actual${actualLate ? ' is-actual-late' : ''}`} style={{ left: `${pct(Math.min(startOffset, actualOffset))}%`, width: `${pct(actualOffset - Math.min(startOffset, actualOffset) + 1)}%` }} />}
+                {actualOffset !== null && <span className={`pr-chip is-actual${actualLate ? ' is-actual-late' : ''}`} style={{ left: `${pct(Math.min(actualStartOffset, actualOffset))}%`, width: `${pct(actualOffset - Math.min(actualStartOffset, actualOffset) + 1)}%` }} />}
                 {todayInGrid && <span className="pr-today" style={{ left: `${pct(offset(today) + 0.5)}%` }} />}
               </div>
             </div>
@@ -115,7 +120,7 @@ export function GanttReport({ title, workspaceName, items, today, team = [] }) {
       <h2>Detail task</h2>
       <table className="pr-table">
         <thead>
-          <tr><th>No</th><th>Task</th><th>PIC</th><th>Mulai</th><th>Selesai</th><th>Durasi</th><th>Status</th><th>Selesai aktual</th></tr>
+          <tr><th>No</th><th>Task</th><th>PIC</th><th>Mulai</th><th>Selesai</th><th>Durasi</th><th>Status</th><th>Mulai aktual</th><th>Selesai aktual</th></tr>
         </thead>
         <tbody>
           {rows.map((row, index) => <tr key={row.task.id}>
@@ -126,6 +131,7 @@ export function GanttReport({ title, workspaceName, items, today, team = [] }) {
             <td>{shortDate.format(row.end)}</td>
             <td>{(row.end - row.start) / DAY_MS + 1} hari</td>
             <td><span className={`pr-status is-${row.status}`}>{STATUS_LABEL[row.status]}</span></td>
+            <td>{row.actualStart === null || row.actualStart === undefined ? '-' : longDate.format(row.actualStart)}</td>
             <td>{row.actual === null ? '-' : longDate.format(row.actual)}</td>
           </tr>)}
         </tbody>

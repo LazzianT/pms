@@ -109,7 +109,7 @@ export function SelectField({ label, name, options, defaultValue, required = fal
   </div>;
 }
 
-export function DateField({ label, name, defaultValue = '', required = false }) {
+export function DateField({ label, name, defaultValue = '', required = false, onChange }) {
   const [value, setValue] = useState(defaultValue || '');
   const [open, setOpen] = useState(false);
   const [view, setView] = useState(() => startOfMonth(fromIso(value) ?? new Date()));
@@ -143,6 +143,7 @@ export function DateField({ label, name, defaultValue = '', required = false }) 
   }
   function pick(date) {
     setValue(toIso(date));
+    onChange?.(toIso(date));
     setOpen(false);
     triggerRef.current?.focus();
   }
